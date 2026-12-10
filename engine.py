@@ -10,6 +10,8 @@ from ctypes import wintypes, HRESULT, POINTER, c_void_p, c_wchar_p, byref, c_ush
 
 try:
     ole32 = ctypes.windll.ole32
+    ole32.CoTaskMemFree.argtypes = [c_void_p]
+    ole32.CoTaskMemFree.restype = None
 
     class GUID(Structure):
         _fields_ = [
@@ -38,6 +40,9 @@ try:
             ("wReserved3", wintypes.WORD),
             ("pwszVal", c_wchar_p)
         ]
+
+    ole32.PropVariantClear.argtypes = [POINTER(PROPVARIANT)]
+    ole32.PropVariantClear.restype = HRESULT
 
     CLSID_MMDeviceEnumerator = GUID(0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E)
     IID_IMMDeviceEnumerator = GUID(0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6)
@@ -70,11 +75,15 @@ try:
                 
             try:
                 dev_vtable = ctypes.cast(ctypes.cast(pDevice, POINTER(c_void_p))[0], POINTER(c_void_p))
-                GetId = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_wchar_p))(dev_vtable[5])
-                pStrId = c_wchar_p()
-                GetId(pDevice, byref(pStrId))
-                endpoint_id = pStrId.value
-                
+                GetId = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_void_p))(dev_vtable[5])
+                pStrId = c_void_p()
+                endpoint_id = None
+                if GetId(pDevice, byref(pStrId)) == 0 and pStrId.value:
+                    try:
+                        endpoint_id = ctypes.wstring_at(pStrId.value)
+                    finally:
+                        ole32.CoTaskMemFree(pStrId)
+
                 OpenPropertyStore = ctypes.WINFUNCTYPE(HRESULT, c_void_p, wintypes.DWORD, POINTER(c_void_p))(dev_vtable[4])
                 pStore = c_void_p()
                 hr = OpenPropertyStore(pDevice, 0, byref(pStore))
@@ -84,9 +93,12 @@ try:
                         store_vtable = ctypes.cast(ctypes.cast(pStore, POINTER(c_void_p))[0], POINTER(c_void_p))
                         GetValue = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(store_vtable[5])
                         pv = PROPVARIANT()
-                        hr = GetValue(pStore, byref(PKEY_Device_FriendlyName), byref(pv))
-                        if hr == 0 and pv.vt == 31:
-                            friendly_name = pv.pwszVal
+                        try:
+                            hr = GetValue(pStore, byref(PKEY_Device_FriendlyName), byref(pv))
+                            if hr == 0 and pv.vt == 31 and pv.pwszVal:
+                                friendly_name = pv.pwszVal
+                        finally:
+                            ole32.PropVariantClear(byref(pv))
                     finally:
                         Release_store = ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(store_vtable[2])
                         Release_store(pStore)
@@ -131,10 +143,13 @@ try:
                     if Item(pCol, i, byref(pDev)) == 0 and pDev.value:
                         try:
                             dev_vtable = ctypes.cast(ctypes.cast(pDev, POINTER(c_void_p))[0], POINTER(c_void_p))
-                            GetId = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_wchar_p))(dev_vtable[5])
-                            pId = c_wchar_p()
+                            GetId = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_void_p))(dev_vtable[5])
+                            pId = c_void_p()
                             if GetId(pDev, byref(pId)) == 0 and pId.value:
-                                ids.append(pId.value)
+                                try:
+                                    ids.append(ctypes.wstring_at(pId.value))
+                                finally:
+                                    ole32.CoTaskMemFree(pId)
                         finally:
                             Release = ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(dev_vtable[2])
                             Release(pDev)
@@ -273,6 +288,11 @@ class AudioEngine:
         self.hp_alpha = float(1.0 / (1.0 + 2.0 * np.pi * 40.0 / self.sample_rate))
         self.hp_px = 0.0
         self.hp_py = 0.0
+        self._hp_pow = self.hp_alpha ** np.arange(1, self.frame_size + 1, dtype=np.float64)
+        self._hp_inv_pow = 1.0 / self._hp_pow
+        self._hp_d = np.empty(self.frame_size, dtype=np.float64)
+        self._zero_frame = np.zeros(self.frame_size, dtype=np.float32)
+        self._web_chunk_buf = np.zeros(self.frame_size, dtype=np.float32)
         
         # Loopback / Monitor (nghe lại giọng qua tai nghe/loa)
         self.monitor_enabled = False
@@ -286,15 +306,7 @@ class AudioEngine:
         self.input_device_id = None
         self.output_device_id = None
         self.headphone_device_id = None  # Tai nghe / Loa thật của bạn để nghe nhạc
-        
-        # Music Pass-Through / Background Audio Mixer
-        self.music_enabled = False
-        self.music_volume = 0.5          # Âm lượng nhạc nền (0.0 -> 1.0)
-        self.music_audio_data = None     # Mảng numpy chứa bài nhạc đã load
-        self.music_pos = 0               # Vị trí con trỏ phát nhạc
-        self.music_file_name = ""
-        self.headphone_stream = None     # Stream phát nhạc ra tai nghe của bạn
-        
+
         # Web / Youtube / Browser Pass-Through (2 Kênh A & B Chống Vọng Tuyệt Đối)
         self.web_passthrough_enabled = False
         self.web_cable_stream = None     # Stream đọc từ Cáp A và phát vào tai nghe của bạn
@@ -328,6 +340,15 @@ class AudioEngine:
         self.output_level = 0.0
         self.speech_prob = 0.0
         self.on_meter_update = None  # Callback (input_lvl, output_lvl, speech_prob)
+        
+        # Mute mic gốc & TTS Virtual Mic Queue
+        self.mute_mic_to_output = False
+        self.tts_mic_queue = deque()
+        self.tts_lock = threading.Lock()
+        self._tts_current_chunk = None
+        self._tts_current_pos = 0
+        self.tts_volume = 1.0
+        self.tts_playing = False
         
         # Streams
         self.stream = None
@@ -412,6 +433,30 @@ class AudioEngine:
                     
         return input_devices, output_devices
 
+    @staticmethod
+    def _find_mme_device_pair(input_device_id, output_device_id):
+        """Tìm cặp thiết bị tương ứng trên MME để Windows tự resample (vd: tai nghe Bluetooth 16kHz)."""
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        mme_id = next((i for i, h in enumerate(hostapis) if 'mme' in h['name'].lower()), None)
+        if mme_id is None:
+            return None, None
+
+        def _match_mme(orig_id, is_input):
+            if orig_id is None or not (0 <= orig_id < len(devices)):
+                return None
+            orig_name = str(devices[orig_id]['name']).strip().lower()
+            chan_key = 'max_input_channels' if is_input else 'max_output_channels'
+            for idx, dev in enumerate(devices):
+                if dev['hostapi'] != mme_id or dev[chan_key] <= 0:
+                    continue
+                cand = str(dev['name']).strip().lower()
+                if cand == orig_name or cand in orig_name or orig_name in cand:
+                    return idx
+            return None
+
+        return _match_mme(input_device_id, True), _match_mme(output_device_id, False)
+
     def start(self, input_device_id=None, output_device_id=None):
         """Bắt đầu luồng lọc âm thời gian thực với chế độ phục hồi tự động"""
         if self.is_running:
@@ -420,6 +465,11 @@ class AudioEngine:
         with self._lock:
             self.input_device_id = input_device_id
             self.output_device_id = output_device_id
+            self.hp_px = 0.0
+            self.hp_py = 0.0
+            self.gate_gain = 0.0
+            self.gate_hold_counter = 0
+            self.mute_mic_to_output = False
             
             # Tạo state RNNoise mới
             self.rnnoise_state = create()
@@ -452,38 +502,27 @@ class AudioEngine:
                     self.stream.start()
                     return True, "Khởi động Audio Stream thành công (Safe Mode)!"
                 except Exception as e:
+                    mme_in, mme_out = self._find_mme_device_pair(self.input_device_id, self.output_device_id)
+                    if mme_in is not None and mme_out is not None and (mme_in, mme_out) != (self.input_device_id, self.output_device_id):
+                        try:
+                            self.stream = sd.Stream(
+                                samplerate=self.sample_rate,
+                                blocksize=self.frame_size,
+                                device=(mme_in, mme_out),
+                                channels=(1, 1),
+                                dtype=np.float32,
+                                callback=self._audio_callback,
+                                latency='high'
+                            )
+                            self.stream.start()
+                            return True, "Khởi động Audio Stream thành công (MME Resample)!"
+                        except Exception as e_mme:
+                            e = e_mme
                     self.is_running = False
                     if self.rnnoise_state:
                         destroy(self.rnnoise_state)
                         self.rnnoise_state = None
                     return False, f"Lỗi khởi động thiết bị: {str(e)}"
-
-    def load_music(self, file_path):
-        """Tải file nhạc (mp3, wav, flac, ogg...) vào bộ nhớ và chuẩn hóa tần số 48kHz"""
-        try:
-            import soundfile as sf
-            data, sr = sf.read(file_path, dtype='float32')
-            # Nếu là stereo thì chuyển sang mono hoặc giữ nguyên
-            if data.ndim > 1:
-                data = np.mean(data, axis=1)
-            # Resample sang 48kHz nếu tần số khác
-            if sr != self.sample_rate:
-                num_samples = int(len(data) * self.sample_rate / sr)
-                indices = np.linspace(0, len(data) - 1, num_samples)
-                data = np.interp(indices, np.arange(len(data)), data).astype(np.float32)
-            self.music_audio_data = data
-            self.music_pos = 0
-            self.music_file_name = file_path.split("/")[-1].split("\\")[-1]
-            return True, f"Đã tải: {self.music_file_name}"
-        except Exception as e:
-            return False, f"Lỗi đọc file nhạc: {str(e)}"
-
-    def toggle_music(self, enable=None):
-        if enable is None:
-            self.music_enabled = not self.music_enabled
-        else:
-            self.music_enabled = enable
-        return self.music_enabled
 
     def stop(self):
         """Dừng luồng mic lọc âm (KHÔNG tắt luồng nhạc tai nghe để bạn nghe nhạc liên tục không bị ngắt quãng)"""
@@ -496,21 +535,111 @@ class AudioEngine:
                 except Exception:
                     pass
                 self.stream = None
-                
-            if self.headphone_stream:
-                try:
-                    self.headphone_stream.stop()
-                    self.headphone_stream.close()
-                except Exception:
-                    pass
-                self.headphone_stream = None
-                
+
             if self.rnnoise_state:
                 try:
                     destroy(self.rnnoise_state)
                 except Exception:
                     pass
                 self.rnnoise_state = None
+
+        self.mute_mic_to_output = False
+        self.stop_tts()
+
+    def play_tts_to_mic(self, audio_48k: np.ndarray, volume: float = None):
+        """Đưa luồng âm thanh TTS 48kHz mono float32 vào hàng đợi phát ra Mic ảo (CABLE Input)."""
+        if audio_48k is None or len(audio_48k) == 0:
+            return
+        chunk = np.ascontiguousarray(np.clip(np.asarray(audio_48k, dtype=np.float32).reshape(-1), -1.0, 1.0))
+        with self.tts_lock:
+            if volume is not None:
+                self.tts_volume = float(np.clip(volume, 0.0, 2.0))
+            self.tts_mic_queue.append(chunk)
+            self.tts_playing = True
+
+    def stop_tts(self):
+        """Dừng phát TTS ra mic ảo và xóa hàng đợi."""
+        with self.tts_lock:
+            self.tts_mic_queue.clear()
+            self._tts_current_chunk = None
+            self._tts_current_pos = 0
+            self.tts_playing = False
+
+    def is_tts_playing(self) -> bool:
+        return self.tts_playing
+
+    def play_preview_to_headphone(self, audio_48k: np.ndarray, volume: float = 0.75):
+        """Phát âm thanh nghe thử trực tiếp ra thiết bị loa/tai nghe mặc định đang bật của Windows."""
+        if audio_48k is None or len(audio_48k) == 0:
+            return
+        scaled = np.clip(np.asarray(audio_48k, dtype=np.float32).reshape(-1) * float(np.clip(volume, 0.0, 1.5)), -1.0, 1.0)
+        dev_id = None
+        out_ch = 2
+        dev_sr = self.sample_rate
+        try:
+            _, def_name = get_windows_default_playback()
+            if def_name:
+                dev_id = find_sd_output_device_by_name(def_name, preferred_hostapi=2)
+            if dev_id is not None:
+                info = sd.query_devices(dev_id)
+                out_ch = min(2, max(1, int(info.get("max_output_channels", 2))))
+                dev_sr = int(info.get("default_samplerate", self.sample_rate))
+        except Exception:
+            dev_id = None
+
+        play_mono = scaled
+        if dev_sr != self.sample_rate and dev_sr > 0:
+            try:
+                import soxr
+                play_mono = soxr.resample(scaled, self.sample_rate, dev_sr).astype(np.float32)
+            except Exception:
+                dev_sr = self.sample_rate
+
+        play_arr = np.column_stack((play_mono, play_mono)) if out_ch >= 2 else play_mono
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        try:
+            if dev_id is not None:
+                sd.play(play_arr, dev_sr, device=dev_id)
+            else:
+                sd.play(play_arr, dev_sr)
+        except Exception:
+            try:
+                sd.play(play_mono, self.sample_rate)
+            except Exception:
+                pass
+
+    def _pop_tts_frames(self, frames: int):
+        """Lấy chính xác `frames` mẫu TTS từ hàng đợi một cách thread-safe trong audio callback."""
+        with self.tts_lock:
+            if self._tts_current_chunk is None and not self.tts_mic_queue:
+                self.tts_playing = False
+                return None
+
+            out = np.zeros(frames, dtype=np.float32)
+            filled = 0
+            while filled < frames:
+                if self._tts_current_chunk is None:
+                    if not self.tts_mic_queue:
+                        break
+                    self._tts_current_chunk = self.tts_mic_queue.popleft()
+                    self._tts_current_pos = 0
+
+                avail = len(self._tts_current_chunk) - self._tts_current_pos
+                take = min(frames - filled, avail)
+                out[filled:filled + take] = self._tts_current_chunk[self._tts_current_pos:self._tts_current_pos + take]
+                filled += take
+                self._tts_current_pos += take
+
+                if self._tts_current_pos >= len(self._tts_current_chunk):
+                    self._tts_current_chunk = None
+                    self._tts_current_pos = 0
+
+            if self._tts_current_chunk is None and not self.tts_mic_queue:
+                self.tts_playing = False
+            return out
 
     def start_web_passthrough(self, cable_output_id, headphone_id):
         """Bật chế độ phát nhạc từ Web/Youtube ra tai nghe / loa ngoài (Kênh A)"""
@@ -740,61 +869,6 @@ class AudioEngine:
         except Exception:
             outdata.fill(0)
 
-
-
-    def start_headphone_monitor(self, headphone_dev_id):
-        """Khởi động stream phát nhạc nền trực tiếp ra tai nghe của bạn"""
-        self.headphone_device_id = headphone_dev_id
-        if self.headphone_stream:
-            try:
-                self.headphone_stream.stop()
-                self.headphone_stream.close()
-            except Exception:
-                pass
-            self.headphone_stream = None
-            
-        if self.headphone_device_id is not None:
-            try:
-                self.headphone_stream = sd.OutputStream(
-                    samplerate=self.sample_rate,
-                    blocksize=self.frame_size,
-                    device=self.headphone_device_id,
-                    channels=1,
-                    dtype=np.float32,
-                    callback=self._headphone_callback,
-                    latency='high'
-                )
-                self.headphone_stream.start()
-            except Exception as e:
-                print(f"Lỗi mở stream tai nghe: {e}")
-
-    def _headphone_callback(self, outdata, frames, time_info, status):
-        """Chỉ phát tiếng nhạc ra tai nghe của bạn (TUYỆT ĐỐI KHÔNG PHÁT TIẾNG MIC CỦA BẠN RA ĐÂY ĐỂ TRÁNH VỌNG)"""
-        outdata.fill(0)
-        if self.music_enabled and self.music_audio_data is not None:
-            music_chunk = self._get_next_music_chunk(frames)
-            outdata[:, 0] = music_chunk * self.music_volume
-
-    def _get_next_music_chunk(self, frames):
-        """Lấy khối nhạc tiếp theo (lặp lại vô tận - Loop)"""
-        if self.music_audio_data is None:
-            return np.zeros(frames, dtype=np.float32)
-        total_len = len(self.music_audio_data)
-        if total_len == 0:
-            return np.zeros(frames, dtype=np.float32)
-            
-        end_pos = self.music_pos + frames
-        if end_pos <= total_len:
-            chunk = self.music_audio_data[self.music_pos:end_pos]
-            self.music_pos = end_pos if end_pos < total_len else 0
-        else:
-            part1 = self.music_audio_data[self.music_pos:]
-            part2_len = frames - len(part1)
-            part2 = self.music_audio_data[:part2_len]
-            chunk = np.concatenate((part1, part2))
-            self.music_pos = part2_len
-        return chunk
-
     def _audio_callback(self, indata, outdata, frames, time_info, status):
         """Callback xử lý từng khối 480 mẫu (10ms) của luồng âm thanh phát vào CABLE Input"""
         try:
@@ -803,15 +877,22 @@ class AudioEngine:
             in_frame = np.nan_to_num(raw_frame, nan=0.0, posinf=1.0, neginf=-1.0)
             in_frame = np.clip(in_frame, -1.0, 1.0)
             
-            # 1. Lọc Infrasonic / Sub-bass 40Hz liên tục (loại bỏ DC offset và rung bàn mà không làm đứt đoạn tín hiệu)
-            hp_frame = np.empty_like(in_frame)
-            px, py, alpha = self.hp_px, self.hp_py, self.hp_alpha
-            for i in range(len(in_frame)):
-                py = alpha * (py + in_frame[i] - px)
-                px = in_frame[i]
-                hp_frame[i] = py
-            self.hp_px, self.hp_py = px, py
-            in_frame = hp_frame
+            # 1. Lọc Infrasonic / Sub-bass 40Hz liên tục (Vectorized NumPy C-speed, 0 Python loop)
+            n = len(in_frame)
+            if n > 0:
+                if n > len(self._hp_pow):
+                    self._hp_pow = self.hp_alpha ** np.arange(1, n + 1, dtype=np.float64)
+                    self._hp_inv_pow = 1.0 / self._hp_pow
+                    self._hp_d = np.empty(n, dtype=np.float64)
+                d = self._hp_d[:n] if n <= len(self._hp_d) else np.empty(n, dtype=np.float64)
+                d[0] = float(in_frame[0]) - self.hp_px
+                if n > 1:
+                    d[1:] = in_frame[1:] - in_frame[:-1]
+                self.hp_px = float(in_frame[-1])
+                scaled = np.cumsum(d * self._hp_inv_pow[:n]) * self.hp_alpha
+                hp_frame = ((self.hp_py + scaled) * self._hp_pow[:n]).astype(np.float32)
+                self.hp_py = float(hp_frame[-1])
+                in_frame = hp_frame
 
             # Tính năng lượng / level đầu vào sau khi lọc
             in_rms = float(np.sqrt(np.mean(in_frame ** 2))) if len(in_frame) > 0 else 0.0
@@ -828,6 +909,8 @@ class AudioEngine:
                 # Chạy qua thuật toán lọc RNNoise trực tiếp trên float32 (zero quantization noise)
                 denoised_frame, speech_prob = process_mono_frame_float(self.rnnoise_state, in_frame)
                 processed_frame = denoised_frame
+
+            if self.denoise_enabled:
                 
                 # Thuật toán Proximity Noise Gate (Phân biệt giọng người gần VS tiếng TikTok / Karaoke xa):
                 # - Giọng bạn nói trực tiếp: in_rms >= noise_gate_threshold VÀ speech_prob >= vad_threshold
@@ -862,25 +945,11 @@ class AudioEngine:
             # Áp dụng Gain Booster (Chỉ khi người dùng chủ động kéo slider gain > 100%)
             if self.gain != 1.0 and self.gate_gain > 0.0:
                 processed_frame = processed_frame * self.gain
-                
-            # Trộn nhạc nền offline (nếu có load file mp3/wav)
-            if self.music_enabled and self.music_audio_data is not None:
-                # Nếu headphone_stream không chạy, ta tự tiến con trỏ music_pos ở đây
-                if self.headphone_stream is None:
-                    music_chunk = self._get_next_music_chunk(frames)
-                else:
-                    # Lấy frame hiện tại tương ứng
-                    start_p = (self.music_pos - frames) % len(self.music_audio_data)
-                    end_p = start_p + frames
-                    if end_p <= len(self.music_audio_data):
-                        music_chunk = self.music_audio_data[start_p:end_p]
-                    else:
-                        p1 = self.music_audio_data[start_p:]
-                        p2 = self.music_audio_data[:frames - len(p1)]
-                        music_chunk = np.concatenate((p1, p2))
-                # Trộn giọng + nhạc offline
-                processed_frame = processed_frame + (music_chunk * self.music_volume)
-                
+
+            # Tùy chọn ngắt giọng thô ra CABLE Input trong lúc TTS đọc
+            if self.mute_mic_to_output:
+                processed_frame = self._zero_frame if frames == len(self._zero_frame) else np.zeros(frames, dtype=np.float32)
+
             # Cập nhật thuật toán Auto-Ducking (Chỉ chạy khi người dùng chủ động bật)
             if self.auto_ducking_enabled:
                 # Nhận diện giọng nói rõ ràng: xác suất tiếng người > 60% và âm lượng mic vượt ngưỡng
@@ -901,7 +970,11 @@ class AudioEngine:
 
             # Trộn nhạc Kênh A (Web/YouTube) vào Mic Kênh B (để gửi sang Discord/Game)
             if self.web_passthrough_enabled and self.web_music_to_mic:
-                web_music_chunk = np.zeros(frames, dtype=np.float32)
+                if frames == len(self._web_chunk_buf):
+                    web_music_chunk = self._web_chunk_buf
+                    web_music_chunk.fill(0)
+                else:
+                    web_music_chunk = np.zeros(frames, dtype=np.float32)
                 n_read = self.web_music_buffer.read(web_music_chunk, frames)
                 if n_read > 0:
                     applied_music_vol = self.web_to_mic_volume
@@ -910,6 +983,11 @@ class AudioEngine:
                         
                     music_layer = web_music_chunk * applied_music_vol
                     processed_frame = processed_frame + music_layer
+
+            # Trộn giọng đọc AI (TTS) gửi vào Mic ảo cho đồng đội trong game nghe
+            tts_chunk = self._pop_tts_frames(frames)
+            if tts_chunk is not None:
+                processed_frame = processed_frame + (tts_chunk * self.tts_volume)
 
             # Giữ biên độ chuẩn [-1.0, 1.0] hoàn toàn trong suốt, bảo toàn 100% âm lượng mặc định gốc của máy
             peak = float(np.max(np.abs(processed_frame)))

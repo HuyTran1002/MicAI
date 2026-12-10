@@ -28,3 +28,8 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Local user settings & API keys
+settings.json
+translation_memory.json
+

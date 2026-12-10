@@ -1,6 +1,12 @@
 import sys
 import os
+
+for _env_k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_k, "1")
+
 import time
+import threading
+import shutil
 import subprocess
 import winreg
 import json
@@ -11,9 +17,9 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QPushButton, QSlider, QProgressBar,
     QFrame, QCheckBox, QSystemTrayIcon, QMenu, QMessageBox, QTabWidget,
-    QScrollArea
+    QScrollArea, QTextEdit, QLineEdit, QSizePolicy
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QCoreApplication
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QCoreApplication, QEvent
 from PyQt6.QtGui import QIcon, QCursor
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 import ctypes
@@ -22,6 +28,11 @@ from ctypes import wintypes
 from engine import (
     AudioEngine, get_windows_default_playback, find_sd_output_device_by_name,
     get_audio_endpoints_fingerprint
+)
+from hotkey_watcher import GlobalHotkeyWatcher, HotkeyCaptureButton
+from overlay_window import GameOverlayWindow
+from translator_engine import (
+    LANGUAGES, SpeechTranslationService, VoiceTranslatorController
 )
 
 AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -114,31 +125,70 @@ DEFAULT_SETTINGS = {
         "minimize_to_tray": True, # Thu nhỏ taskbar khi bấm X
         "auto_start_mic": True,   # Tự động bật mic khi mở app
         "current_tab": 0          # Tab mở gần nhất
+    },
+    "translator_settings": {
+        "my_lang": "vi",
+        "my_target_lang": "en",
+        "tts_volume": 100,
+        "mute_raw_mic_on_ptt": True,
+        "wait_for_game_ptt": True,
+        "game_ptt_hotkey": "V",
+        "copy_hotkey": "F7",
+        "speak_hotkey": "F8",
+        "tts_preview_hp": True,
+        "gemini_api_key": "",
+        "ai_refine_enabled": True,
+        "overlay_enabled": False,
+        "overlay_locked": True,
+        "overlay_hotkey": "F9",
+        "overlay_chat_hotkey": "F10",
+        "overlay_opacity": 75,
+        "overlay_font_size": 13,
+        "overlay_show_original": True,
+        "overlay_auto_hide_sec": 12,
+        "overlay_geometry": [40, 80, 440, 200]
     }
 }
 
-def get_config_dir():
+def _migrate_legacy_config_files(cfg_dir):
+    """Chuyển cấu hình cũ (cạnh app.py hoặc file .exe) vào %APPDATA% một lần nếu chưa tồn tại."""
     try:
+        candidates = []
         if getattr(sys, 'frozen', False):
-            base_dir = os.path.dirname(os.path.abspath(sys.executable))
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            candidates.append(exe_dir)
+            candidates.append(os.path.dirname(exe_dir))
         else:
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            
-        test_file = os.path.join(base_dir, ".write_test")
-        with open(test_file, "w") as f:
-            f.write("1")
-        os.remove(test_file)
-        return base_dir
+            candidates.append(os.path.dirname(os.path.abspath(__file__)))
+
+        cfg_real = os.path.abspath(cfg_dir)
+        for fname in ("settings.json",):
+            dst = os.path.join(cfg_dir, fname)
+            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+                continue
+            for src_dir in candidates:
+                if not src_dir or os.path.abspath(src_dir) == cfg_real:
+                    continue
+                src = os.path.join(src_dir, fname)
+                if os.path.exists(src) and os.path.getsize(src) > 0:
+                    shutil.copy2(src, dst)
+                    break
     except Exception:
         pass
-        
+
+
+def get_config_dir():
     appdata = os.getenv('APPDATA')
     if appdata:
         cfg_dir = os.path.join(appdata, "AIMicNoiseCanceller")
         os.makedirs(cfg_dir, exist_ok=True)
+        _migrate_legacy_config_files(cfg_dir)
         return cfg_dir
-        
-    return os.path.expanduser("~")
+
+    cfg_dir = os.path.join(os.path.expanduser("~"), ".AIMicNoiseCanceller")
+    os.makedirs(cfg_dir, exist_ok=True)
+    _migrate_legacy_config_files(cfg_dir)
+    return cfg_dir
 
 SETTINGS_FILE_PATH = os.path.join(get_config_dir(), "settings.json")
 
@@ -505,6 +555,17 @@ QProgressBar::chunk {{
 
 class SignalEmitter(QObject):
     meter_signal = pyqtSignal(float, float, float)
+    my_translated = pyqtSignal(str, str)
+    translator_status = pyqtSignal(str, str)
+    ptt_ui_state = pyqtSignal(str)
+
+class _NoWheelFilter(QObject):
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -527,6 +588,32 @@ class MainWindow(QMainWindow):
         self.signals = SignalEmitter()
         self.signals.meter_signal.connect(self.update_meters_ui)
         self.engine.on_meter_update = self._on_meter_engine_callback
+
+        # Hệ thống Chat Dịch chuẩn ngữ pháp & Overlay
+        self.translation_service = SpeechTranslationService()
+        self.voice_translator = VoiceTranslatorController(self.engine, self.translation_service)
+        self.overlay = GameOverlayWindow()
+        self._hide_overlay_after_speak = False
+        self.hotkey_watcher = GlobalHotkeyWatcher(self)
+
+        self.voice_translator.on_translated = lambda orig, tr: self.signals.my_translated.emit(orig, tr)
+        self.voice_translator.on_status = lambda msg, col: self.signals.translator_status.emit(msg, col)
+        self.voice_translator.on_ptt_state = lambda st: self.signals.ptt_ui_state.emit(st)
+
+        self.signals.my_translated.connect(self._on_my_translated)
+        self.signals.translator_status.connect(self._on_translator_status)
+        self.signals.ptt_ui_state.connect(self._on_ptt_ui_state)
+
+        self.hotkey_watcher.overlay_toggle_triggered.connect(self.toggle_overlay_visibility)
+        self.hotkey_watcher.overlay_chat_triggered.connect(self.toggle_overlay_chat)
+        self.hotkey_watcher.copy_triggered.connect(self._on_hotkey_copy_triggered)
+        self.hotkey_watcher.speak_triggered.connect(self._on_hotkey_speak_triggered)
+        self.hotkey_watcher.game_ptt_pressed.connect(self._on_game_ptt_pressed)
+        self.overlay.geometry_changed.connect(self._on_overlay_geometry_changed)
+        self.overlay.chat_submitted.connect(self._on_overlay_chat_submitted)
+        self.overlay.copy_requested.connect(self._on_copy_requested)
+        self.overlay.speak_requested.connect(self._on_speak_requested)
+        self.hotkey_watcher.start()
         
         self.input_devices_list = []
         self.output_devices_list = []
@@ -547,9 +634,9 @@ class MainWindow(QMainWindow):
         self._last_endpoints_fingerprint = get_audio_endpoints_fingerprint()
         self._last_default_playback_ep, _ = get_windows_default_playback()
         
-        # Timer tự động theo dõi thay đổi thiết bị âm thanh mặc định của Windows (1.2s / lần, siêu nhẹ, không lag game)
+        # Timer tự động theo dõi thay đổi thiết bị âm thanh mặc định của Windows (2.5s / lần, siêu nhẹ, không lag game)
         self.device_watch_timer = QTimer(self)
-        self.device_watch_timer.setInterval(1200)
+        self.device_watch_timer.setInterval(2500)
         self.device_watch_timer.timeout.connect(self.check_default_device_change)
         self.device_watch_timer.start()
 
@@ -586,9 +673,9 @@ class MainWindow(QMainWindow):
         btn_box.addWidget(reset_btn)
 
         refresh_btn = QPushButton("🔄 Làm mới", objectName="refreshBtn")
-        refresh_btn.setToolTip("Quét lại danh sách thiết bị âm thanh")
+        refresh_btn.setToolTip("Quét lại danh sách thiết bị âm thanh (kể cả mic rời mới cắm)")
         refresh_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        refresh_btn.clicked.connect(self.refresh_devices)
+        refresh_btn.clicked.connect(self.refresh_devices_action)
         btn_box.addWidget(refresh_btn)
 
         header_layout.addLayout(btn_box)
@@ -883,6 +970,416 @@ class MainWindow(QMainWindow):
         layout_tab_music.addStretch()
         
         self.tabs.addTab(create_tab_scroll(tab_music), "🌐 Nhạc 2 Kênh (Kênh A)")
+
+        # ==========================================================
+        # TAB 3: 🌐 Dịch Giọng & Overlay
+        # ==========================================================
+        tab_translator = QWidget()
+        tab_translator.setObjectName("tabScrollContent")
+        layout_tab_tr = QVBoxLayout(tab_translator)
+        layout_tab_tr.setSpacing(10)
+        layout_tab_tr.setContentsMargins(10, 10, 10, 10)
+
+        # --- Khung 1: Dịch giọng của tôi (Push-To-Talk -> Mic Game) ---
+        group_my = QFrame()
+        group_my.setProperty("class", "innerGroup")
+        my_vbox = QVBoxLayout(group_my)
+        my_vbox.setSpacing(6)
+        my_vbox.setContentsMargins(12, 10, 12, 10)
+
+        lbl_my_title = QLabel("💬 CHAT DỊCH & ĐỌC VÀO MIC GAME (GEMINI AI + EMMA NEURAL)", objectName="groupTitle")
+        lbl_my_title.setProperty("class", "groupTitle")
+        my_vbox.addWidget(lbl_my_title)
+
+        my_lang_row = QHBoxLayout()
+        my_lang_row.setSpacing(8)
+        lbl_my_src = QLabel("Tôi gõ:")
+        lbl_my_src.setProperty("class", "fieldLabel")
+        self.my_src_lang_combo = QComboBox()
+        self.my_dst_lang_combo = QComboBox()
+        for code, info in LANGUAGES.items():
+            self.my_src_lang_combo.addItem(info["name"], code)
+            self.my_dst_lang_combo.addItem(info["name"], code)
+        self.my_src_lang_combo.currentIndexChanged.connect(self.on_translator_config_changed)
+        self.my_dst_lang_combo.currentIndexChanged.connect(self.on_translator_config_changed)
+
+        lbl_my_arrow = QLabel("➔ Đọc vào Game:")
+        lbl_my_arrow.setProperty("class", "fieldLabel")
+        my_lang_row.addWidget(lbl_my_src)
+        my_lang_row.addWidget(self.my_src_lang_combo, 1)
+        my_lang_row.addWidget(lbl_my_arrow)
+        my_lang_row.addWidget(self.my_dst_lang_combo, 1)
+        my_vbox.addLayout(my_lang_row)
+
+        voice_row = QHBoxLayout()
+        voice_row.setSpacing(6)
+        lbl_voice = QLabel("🎀 Giọng đọc: Nữ ngọt ngào, tự nhiên (Emma Neural)")
+        lbl_voice.setProperty("class", "fieldLabel")
+        lbl_voice.setStyleSheet("color: #F472B6; font-weight: 600; font-size: 11px;")
+
+        self.voice_preview_btn = QPushButton("🔊 Nghe thử")
+        self.voice_preview_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.voice_preview_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; color: #38BDF8; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover { border-color: #38BDF8; background-color: #273548; }"
+        )
+        self.voice_preview_btn.clicked.connect(self.preview_selected_voice)
+
+        voice_row.addWidget(lbl_voice, 1)
+        voice_row.addWidget(self.voice_preview_btn)
+        my_vbox.addLayout(voice_row)
+
+        for _cb in (self.my_src_lang_combo, self.my_dst_lang_combo):
+            _cb.setMinimumWidth(0)
+            _cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+
+        game_hk_row = QHBoxLayout()
+        game_hk_row.setSpacing(6)
+        self.wait_game_ptt_cb = QCheckBox("Chờ bấm phím Mic Game mới phát:")
+        self.wait_game_ptt_cb.setToolTip("Dịch xong chờ bạn giữ phím Push-To-Talk trong Valorant (vd: V) mới phát vào Mic ảo")
+        self.wait_game_ptt_cb.setChecked(True)
+        self.wait_game_ptt_cb.toggled.connect(self.on_translator_config_changed)
+        self.game_ptt_hotkey_btn = HotkeyCaptureButton("V")
+        self.game_ptt_hotkey_btn.capture_state_changed.connect(self._on_hotkey_capture_state)
+        self.game_ptt_hotkey_btn.hotkey_changed.connect(self._on_game_ptt_hotkey_changed)
+        self.game_ptt_clear_btn = QPushButton("✕")
+        self.game_ptt_clear_btn.setFixedWidth(28)
+        self.game_ptt_clear_btn.setToolTip("Xóa phím Mic Game")
+        self.game_ptt_clear_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.game_ptt_clear_btn.clicked.connect(self.game_ptt_hotkey_btn.clear_hotkey)
+        game_hk_row.addWidget(self.wait_game_ptt_cb)
+        game_hk_row.addWidget(self.game_ptt_hotkey_btn, 1)
+        game_hk_row.addWidget(self.game_ptt_clear_btn)
+        my_vbox.addLayout(game_hk_row)
+
+        cb_row = QHBoxLayout()
+        cb_row.setSpacing(12)
+        self.mute_raw_mic_cb = QCheckBox("Ngắt mic gốc khi AI đang đọc")
+        self.mute_raw_mic_cb.setToolTip("Tắt mic thật trong lúc giọng AI đang đọc vào game để không bị lẫn tiếng")
+        self.mute_raw_mic_cb.setChecked(True)
+        self.mute_raw_mic_cb.toggled.connect(self.on_translator_config_changed)
+
+        self.tts_preview_hp_cb = QCheckBox("Nghe thử giọng dịch ở tai nghe")
+        self.tts_preview_hp_cb.setChecked(True)
+        self.tts_preview_hp_cb.toggled.connect(self.on_translator_config_changed)
+        cb_row.addWidget(self.mute_raw_mic_cb)
+        cb_row.addWidget(self.tts_preview_hp_cb)
+        my_vbox.addLayout(cb_row)
+
+        tts_vol_row = QHBoxLayout()
+        tts_vol_row.setSpacing(8)
+        lbl_tts_vol = QLabel("Âm lượng đọc vào Mic:")
+        lbl_tts_vol.setProperty("class", "fieldLabel")
+        self.tts_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tts_vol_slider.setRange(20, 150)
+        self.tts_vol_slider.setValue(100)
+        self.tts_vol_lbl = QLabel("100%")
+        self.tts_vol_lbl.setFixedWidth(40)
+        self.tts_vol_lbl.setStyleSheet("color: #34D399; font-weight: bold; font-size: 11px;")
+        self.tts_vol_slider.valueChanged.connect(self.on_tts_vol_changed)
+        tts_vol_row.addWidget(lbl_tts_vol)
+        tts_vol_row.addWidget(self.tts_vol_slider, 1)
+        tts_vol_row.addWidget(self.tts_vol_lbl)
+        my_vbox.addLayout(tts_vol_row)
+
+        tab_chat_row = QHBoxLayout()
+        tab_chat_row.setSpacing(6)
+        self.tab_chat_input = QLineEdit()
+        self.tab_chat_input.setPlaceholderText("Gõ câu cần dịch rồi bấm Enter (hoặc bấm F10 trong game)...")
+        self.tab_chat_input.setFixedHeight(34)
+        self.tab_chat_input.setStyleSheet(
+            "QLineEdit { background-color: #0F172A; color: #F8FAFC; border: 1px solid #334155; border-radius: 7px; padding: 0 10px; font-size: 12px; }"
+            "QLineEdit:focus { border-color: #10B981; }"
+        )
+        self.tab_chat_input.returnPressed.connect(self._on_tab_chat_submitted)
+        self.tab_chat_send_btn = QPushButton("➤ Dịch")
+        self.tab_chat_send_btn.setFixedHeight(34)
+        self.tab_chat_send_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.tab_chat_send_btn.setStyleSheet(
+            "QPushButton { background-color: #10B981; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 14px; font-weight: bold; font-size: 12px; }"
+            "QPushButton:hover { background-color: #059669; }"
+        )
+        self.tab_chat_send_btn.clicked.connect(self._on_tab_chat_submitted)
+        tab_chat_row.addWidget(self.tab_chat_input, 1)
+        tab_chat_row.addWidget(self.tab_chat_send_btn)
+        my_vbox.addLayout(tab_chat_row)
+
+        result_row = QHBoxLayout()
+        result_row.setSpacing(6)
+        self.last_result_edit = QLineEdit()
+        self.last_result_edit.setPlaceholderText("Bản dịch hiện ở đây — chọn Copy hoặc Phát qua Mic...")
+        self.last_result_edit.setFixedHeight(32)
+        self.last_result_edit.setStyleSheet(
+            "QLineEdit { background-color: #0F172A; color: #34D399; border: 1px solid #334155; border-radius: 6px; padding: 0 9px; font-size: 12px; font-weight: 600; }"
+            "QLineEdit:focus { border-color: #38BDF8; }"
+        )
+        self.copy_result_btn = QPushButton("📋 Copy")
+        self.copy_result_btn.setFixedHeight(32)
+        self.copy_result_btn.setEnabled(False)
+        self.copy_result_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.copy_result_btn.setStyleSheet(
+            "QPushButton { background-color: #334155; color: #F8FAFC; border: 1px solid #475569; border-radius: 6px; padding: 0 11px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover:enabled { background-color: #475569; border-color: #38BDF8; }"
+            "QPushButton:disabled { background-color: #1E293B; color: #64748B; border-color: #222634; }"
+        )
+        self.copy_result_btn.clicked.connect(self._on_tab_copy_clicked)
+
+        self.speak_result_btn = QPushButton("🔊 Phát Mic")
+        self.speak_result_btn.setFixedHeight(32)
+        self.speak_result_btn.setEnabled(False)
+        self.speak_result_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.speak_result_btn.setStyleSheet(
+            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 12px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover:enabled { background-color: #0369A1; }"
+            "QPushButton:disabled { background-color: #1E293B; color: #64748B; }"
+        )
+        self.speak_result_btn.clicked.connect(self._on_tab_speak_clicked)
+        self.last_result_edit.textChanged.connect(
+            lambda t: (
+                self.copy_result_btn.setEnabled(bool(t.strip())),
+                self.speak_result_btn.setEnabled(bool(t.strip())),
+            )
+        )
+        result_row.addWidget(self.last_result_edit, 1)
+        result_row.addWidget(self.copy_result_btn)
+        result_row.addWidget(self.speak_result_btn)
+        my_vbox.addLayout(result_row)
+
+        action_hk_row = QHBoxLayout()
+        action_hk_row.setSpacing(6)
+        lbl_copy_hk = QLabel("Phím Copy:")
+        lbl_copy_hk.setProperty("class", "fieldLabel")
+        self.copy_hotkey_btn = HotkeyCaptureButton("F7")
+        self.copy_hotkey_btn.capture_state_changed.connect(self._on_hotkey_capture_state)
+        self.copy_hotkey_btn.hotkey_changed.connect(self._on_copy_hotkey_changed)
+        copy_hk_clear = QPushButton("✕")
+        copy_hk_clear.setFixedWidth(24)
+        copy_hk_clear.setToolTip("Xóa phím tắt Copy")
+        copy_hk_clear.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        copy_hk_clear.clicked.connect(self.copy_hotkey_btn.clear_hotkey)
+
+        lbl_speak_hk = QLabel("Phím Phát:")
+        lbl_speak_hk.setProperty("class", "fieldLabel")
+        self.speak_hotkey_btn = HotkeyCaptureButton("F8")
+        self.speak_hotkey_btn.capture_state_changed.connect(self._on_hotkey_capture_state)
+        self.speak_hotkey_btn.hotkey_changed.connect(self._on_speak_hotkey_changed)
+        speak_hk_clear = QPushButton("✕")
+        speak_hk_clear.setFixedWidth(24)
+        speak_hk_clear.setToolTip("Xóa phím tắt Phát")
+        speak_hk_clear.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        speak_hk_clear.clicked.connect(self.speak_hotkey_btn.clear_hotkey)
+
+        action_hk_row.addWidget(lbl_copy_hk)
+        action_hk_row.addWidget(self.copy_hotkey_btn, 1)
+        action_hk_row.addWidget(copy_hk_clear)
+        action_hk_row.addWidget(lbl_speak_hk)
+        action_hk_row.addWidget(self.speak_hotkey_btn, 1)
+        action_hk_row.addWidget(speak_hk_clear)
+        my_vbox.addLayout(action_hk_row)
+
+        self.translator_status_lbl = QLabel("● Sẵn sàng chat dịch in-game")
+        self.translator_status_lbl.setWordWrap(True)
+        self.translator_status_lbl.setMinimumWidth(0)
+        self.translator_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.translator_status_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 500;")
+        my_vbox.addWidget(self.translator_status_lbl)
+
+        group_my.setMinimumWidth(0)
+        tab_translator.setMinimumWidth(0)
+
+        layout_tab_tr.addWidget(group_my)
+
+        # --- Khung 3: Game Overlay (Valorant / Borderless) ---
+        group_ovl = QFrame()
+        group_ovl.setProperty("class", "innerGroup")
+        ovl_vbox = QVBoxLayout(group_ovl)
+        ovl_vbox.setSpacing(6)
+        ovl_vbox.setContentsMargins(12, 10, 12, 10)
+
+        ovl_hdr = QHBoxLayout()
+        lbl_ovl_title = QLabel("🖥️ GAME OVERLAY HIỂN THỊ TRÊN GAME", objectName="groupTitle")
+        lbl_ovl_title.setProperty("class", "groupTitle")
+        ovl_hdr.addWidget(lbl_ovl_title)
+        ovl_hdr.addStretch()
+
+        self.overlay_toggle_btn = QPushButton("🖥️ Hiện Overlay")
+        self.overlay_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.overlay_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #334155; color: #F8FAFC; border: none; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover { background-color: #475569; }"
+        )
+        self.overlay_toggle_btn.clicked.connect(self.toggle_overlay_visibility)
+
+        self.overlay_lock_btn = QPushButton("🔒 Đang Khóa (Xuyên chuột)")
+        self.overlay_lock_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.overlay_lock_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; color: #38BDF8; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover { border-color: #38BDF8; }"
+        )
+        self.overlay_lock_btn.clicked.connect(self.toggle_overlay_lock)
+
+        ovl_hdr.addWidget(self.overlay_toggle_btn)
+        ovl_hdr.addWidget(self.overlay_lock_btn)
+        ovl_vbox.addLayout(ovl_hdr)
+
+        ovl_hk_row = QHBoxLayout()
+        ovl_hk_row.setSpacing(6)
+        lbl_ovl_hk = QLabel("Phím ẩn/hiện Overlay:")
+        lbl_ovl_hk.setFixedWidth(135)
+        lbl_ovl_hk.setProperty("class", "fieldLabel")
+        self.overlay_hotkey_btn = HotkeyCaptureButton("F9")
+        self.overlay_hotkey_btn.capture_state_changed.connect(self._on_hotkey_capture_state)
+        self.overlay_hotkey_btn.hotkey_changed.connect(self._on_overlay_hotkey_changed)
+        self.overlay_hotkey_clear_btn = QPushButton("✕")
+        self.overlay_hotkey_clear_btn.setFixedWidth(28)
+        self.overlay_hotkey_clear_btn.setToolTip("Xóa phím tắt Overlay")
+        self.overlay_hotkey_clear_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.overlay_hotkey_clear_btn.clicked.connect(self.overlay_hotkey_btn.clear_hotkey)
+        ovl_hk_row.addWidget(lbl_ovl_hk)
+        ovl_hk_row.addWidget(self.overlay_hotkey_btn, 1)
+        ovl_hk_row.addWidget(self.overlay_hotkey_clear_btn)
+        ovl_vbox.addLayout(ovl_hk_row)
+
+        ovl_chat_hk_row = QHBoxLayout()
+        ovl_chat_hk_row.setSpacing(6)
+        lbl_ovl_chat_hk = QLabel("Phím gõ nhanh Overlay:")
+        lbl_ovl_chat_hk.setFixedWidth(135)
+        lbl_ovl_chat_hk.setProperty("class", "fieldLabel")
+        self.overlay_chat_hotkey_btn = HotkeyCaptureButton("F10")
+        self.overlay_chat_hotkey_btn.setToolTip("Mở khung nhập câu cần dịch trực tiếp trên Overlay (Enter gửi • Esc thoát)")
+        self.overlay_chat_hotkey_btn.capture_state_changed.connect(self._on_hotkey_capture_state)
+        self.overlay_chat_hotkey_btn.hotkey_changed.connect(self._on_overlay_chat_hotkey_changed)
+        self.overlay_chat_hotkey_clear_btn = QPushButton("✕")
+        self.overlay_chat_hotkey_clear_btn.setFixedWidth(28)
+        self.overlay_chat_hotkey_clear_btn.setToolTip("Xóa phím tắt gõ nhanh Overlay")
+        self.overlay_chat_hotkey_clear_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.overlay_chat_hotkey_clear_btn.clicked.connect(self.overlay_chat_hotkey_btn.clear_hotkey)
+        ovl_chat_hk_row.addWidget(lbl_ovl_chat_hk)
+        ovl_chat_hk_row.addWidget(self.overlay_chat_hotkey_btn, 1)
+        ovl_chat_hk_row.addWidget(self.overlay_chat_hotkey_clear_btn)
+        ovl_vbox.addLayout(ovl_chat_hk_row)
+
+        ovl_style_row = QHBoxLayout()
+        ovl_style_row.setSpacing(8)
+        lbl_op = QLabel("Độ mờ:")
+        lbl_op.setProperty("class", "fieldLabel")
+        self.ovl_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ovl_opacity_slider.setRange(25, 100)
+        self.ovl_opacity_slider.setValue(75)
+        self.ovl_opacity_lbl = QLabel("75%")
+        self.ovl_opacity_lbl.setFixedWidth(36)
+        self.ovl_opacity_slider.valueChanged.connect(self.on_overlay_appearance_changed)
+
+        lbl_fs = QLabel("Cỡ chữ:")
+        lbl_fs.setProperty("class", "fieldLabel")
+        self.ovl_font_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ovl_font_slider.setRange(10, 22)
+        self.ovl_font_slider.setValue(13)
+        self.ovl_font_lbl = QLabel("13px")
+        self.ovl_font_lbl.setFixedWidth(34)
+        self.ovl_font_slider.valueChanged.connect(self.on_overlay_appearance_changed)
+
+        ovl_style_row.addWidget(lbl_op)
+        ovl_style_row.addWidget(self.ovl_opacity_slider, 1)
+        ovl_style_row.addWidget(self.ovl_opacity_lbl)
+        ovl_style_row.addWidget(lbl_fs)
+        ovl_style_row.addWidget(self.ovl_font_slider, 1)
+        ovl_style_row.addWidget(self.ovl_font_lbl)
+        ovl_vbox.addLayout(ovl_style_row)
+
+        ovl_opt_row = QHBoxLayout()
+        ovl_opt_row.setSpacing(8)
+        self.ovl_show_orig_cb = QCheckBox("Hiện câu gốc")
+        self.ovl_show_orig_cb.setChecked(True)
+        self.ovl_show_orig_cb.toggled.connect(self.on_overlay_appearance_changed)
+
+        lbl_ah = QLabel("Tự ẩn (s):")
+        lbl_ah.setProperty("class", "fieldLabel")
+        self.ovl_autohide_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ovl_autohide_slider.setRange(0, 30)
+        self.ovl_autohide_slider.setValue(12)
+        self.ovl_autohide_lbl = QLabel("12s")
+        self.ovl_autohide_lbl.setFixedWidth(30)
+        self.ovl_autohide_slider.valueChanged.connect(self.on_overlay_appearance_changed)
+
+        self.ovl_reset_pos_btn = QPushButton("↺ Vị trí mặc định")
+        self.ovl_reset_pos_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.ovl_reset_pos_btn.clicked.connect(self.reset_overlay_position)
+
+        ovl_opt_row.addWidget(self.ovl_show_orig_cb)
+        ovl_opt_row.addWidget(lbl_ah)
+        ovl_opt_row.addWidget(self.ovl_autohide_slider, 1)
+        ovl_opt_row.addWidget(self.ovl_autohide_lbl)
+        ovl_opt_row.addWidget(self.ovl_reset_pos_btn)
+        ovl_vbox.addLayout(ovl_opt_row)
+
+        ovl_tip = QLabel("💡 Chơi Valorant / Game ở chế độ Windowed Fullscreen (Borderless) để Overlay nổi trên game & an toàn 100% với Anti-Cheat.")
+        ovl_tip.setProperty("class", "hintLabel")
+        ovl_tip.setWordWrap(True)
+        ovl_vbox.addWidget(ovl_tip)
+
+        layout_tab_tr.addWidget(group_ovl)
+
+        # --- Khung 3: Gemini AI Dịch Chuẩn Ngữ Pháp (0% CPU/GPU) ---
+        group_ai = QFrame()
+        group_ai.setProperty("class", "innerGroup")
+        ai_vbox = QVBoxLayout(group_ai)
+        ai_vbox.setSpacing(6)
+        ai_vbox.setContentsMargins(12, 10, 12, 10)
+
+        lbl_ai_title = QLabel("🧠 GEMINI AI DỊCH CHUẨN NGỮ PHÁP (0% CPU/GPU)", objectName="groupTitle")
+        lbl_ai_title.setProperty("class", "groupTitle")
+        ai_vbox.addWidget(lbl_ai_title)
+
+        gemini_row = QHBoxLayout()
+        gemini_row.setSpacing(8)
+        self.ai_refine_cb = QCheckBox("Dùng Gemini AI dịch chuẩn ngữ pháp:")
+        self.ai_refine_cb.setChecked(True)
+        self.ai_refine_cb.toggled.connect(self.on_translator_config_changed)
+        self.gemini_key_edit = QLineEdit()
+        self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gemini_key_edit.setPlaceholderText("Tùy chọn: dán Gemini API Key miễn phí...")
+        self.gemini_key_edit.setStyleSheet(
+            "QLineEdit { background-color: #0F172A; color: #E2E8F0; border: 1px solid #334155; border-radius: 5px; padding: 4px 8px; font-size: 11px; }"
+        )
+        self.gemini_key_edit.textChanged.connect(self.on_translator_config_changed)
+        gemini_row.addWidget(self.ai_refine_cb)
+        gemini_row.addWidget(self.gemini_key_edit, 1)
+        ai_vbox.addLayout(gemini_row)
+
+        layout_tab_tr.addWidget(group_ai)
+
+        # --- Khung 4: Lịch sử dịch phiên (RAM-only) ---
+        group_log = QFrame()
+        group_log.setProperty("class", "innerGroup")
+        log_vbox = QVBoxLayout(group_log)
+        log_vbox.setSpacing(6)
+        log_vbox.setContentsMargins(12, 10, 12, 10)
+
+        log_hdr = QHBoxLayout()
+        lbl_log_title = QLabel("📝 LỊCH SỬ DỊCH PHIÊN HIỆN TẠI (CHỈ LƯU RAM)", objectName="groupTitle")
+        lbl_log_title.setProperty("class", "groupTitle")
+        log_hdr.addWidget(lbl_log_title)
+        log_hdr.addStretch()
+        self.clear_log_btn = QPushButton("🗑️ Xóa")
+        self.clear_log_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.clear_log_btn.clicked.connect(self.clear_translation_history)
+        log_hdr.addWidget(self.clear_log_btn)
+        log_vbox.addLayout(log_hdr)
+
+        self.trans_log_box = QTextEdit()
+        self.trans_log_box.setReadOnly(True)
+        self.trans_log_box.setFixedHeight(105)
+        self.trans_log_box.setPlaceholderText("Các câu dịch của bạn sẽ hiển thị tại đây (tự xóa khi tắt app)...")
+        self.trans_log_box.setStyleSheet(
+            "QTextEdit { background-color: #0F172A; color: #E2E8F0; border: 1px solid #222634; border-radius: 6px; padding: 6px; font-size: 11px; }"
+        )
+        log_vbox.addWidget(self.trans_log_box)
+
+        layout_tab_tr.addWidget(group_log)
+        layout_tab_tr.addStretch()
+
+        self.tabs.addTab(create_tab_scroll(tab_translator), "🌐 Chat Dịch & Overlay")
         
         main_layout.addWidget(self.tabs, stretch=1)
         
@@ -988,6 +1485,12 @@ class MainWindow(QMainWindow):
         footer_vbox.addLayout(row2)
         
         main_layout.addLayout(footer_vbox)
+
+        # Chặn lăn chuột làm thay đổi nhầm ComboBox / Slider khi cuộn trang
+        self._no_wheel_filter = _NoWheelFilter(self)
+        for w in self.findChildren((QComboBox, QSlider)):
+            w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            w.installEventFilter(self._no_wheel_filter)
 
 
     def toggle_autostart(self, checked):
@@ -1118,6 +1621,10 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         show_action = menu.addAction("Mở giao diện")
         show_action.triggered.connect(self.show_window)
+        ovl_vis_action = menu.addAction("Hiện / Ẩn Game Overlay")
+        ovl_vis_action.triggered.connect(self.toggle_overlay_visibility)
+        ovl_lock_action = menu.addAction("Khóa / Mở khóa Overlay")
+        ovl_lock_action.triggered.connect(self.toggle_overlay_lock)
         menu.addSeparator()
         quit_action = menu.addAction("Thoát hoàn toàn")
         quit_action.triggered.connect(self.quit_application)
@@ -1164,6 +1671,14 @@ class MainWindow(QMainWindow):
 
     def quit_application(self):
         self.save_settings_immediately()
+        try:
+            self.hotkey_watcher.stop()
+        except Exception:
+            pass
+        try:
+            self.overlay.close()
+        except Exception:
+            pass
         self.stop_audio()
         self.engine.stop_web_passthrough()
         try:
@@ -1515,8 +2030,6 @@ class MainWindow(QMainWindow):
             )
 
     def change_headphone_device(self, index):
-        hp_id = self.hp_combo.currentData()
-        self.engine.start_headphone_monitor(hp_id)
         self.on_web_device_changed(index)
 
     def toggle_denoise(self, checked):
@@ -1612,8 +2125,6 @@ class MainWindow(QMainWindow):
         if success:
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
-            self.input_combo.setEnabled(False)
-            self.output_combo.setEnabled(False)
             self._autostart_retries = 0
         else:
             if not self.isVisible() and getattr(self, '_autostart_retries', 0) < 3:
@@ -1622,12 +2133,25 @@ class MainWindow(QMainWindow):
             elif self.isVisible():
                 QMessageBox.critical(self, "Lỗi kết nối âm thanh", msg)
 
+    def on_mic_routing_changed(self, index):
+        if getattr(self, '_is_loading_settings', False) or getattr(self, '_switching_mic_routing', False):
+            return
+        if not self.engine.is_running:
+            return
+        self._switching_mic_routing = True
+        try:
+            self.stop_audio()
+            self.start_audio()
+        finally:
+            self._switching_mic_routing = False
+
+    def refresh_devices_action(self):
+        self._perform_device_switch()
+
     def stop_audio(self):
         self.engine.stop()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.input_combo.setEnabled(True)
-        self.output_combo.setEnabled(True)
         self.in_meter.setValue(0)
         self.out_meter.setValue(0)
         self.speech_indicator.setText("● Phát hiện giọng nói: 0%")
@@ -1658,6 +2182,8 @@ class MainWindow(QMainWindow):
             )
 
     def connect_change_events(self):
+        self.input_combo.currentIndexChanged.connect(self.on_mic_routing_changed)
+        self.output_combo.currentIndexChanged.connect(self.on_mic_routing_changed)
         self.input_combo.currentIndexChanged.connect(self.trigger_save_settings)
         self.output_combo.currentIndexChanged.connect(self.trigger_save_settings)
         self.music_in_combo.currentIndexChanged.connect(self.trigger_save_settings)
@@ -1677,6 +2203,20 @@ class MainWindow(QMainWindow):
         self.auto_start_mic_cb.toggled.connect(self.trigger_save_settings)
         self.tray_cb.toggled.connect(self.trigger_save_settings)
         self.tabs.currentChanged.connect(self.trigger_save_settings)
+
+        # Translator & Overlay settings events
+        self.my_src_lang_combo.currentIndexChanged.connect(self.trigger_save_settings)
+        self.my_dst_lang_combo.currentIndexChanged.connect(self.trigger_save_settings)
+        self.mute_raw_mic_cb.toggled.connect(self.trigger_save_settings)
+        self.wait_game_ptt_cb.toggled.connect(self.trigger_save_settings)
+        self.tts_preview_hp_cb.toggled.connect(self.trigger_save_settings)
+        self.tts_vol_slider.valueChanged.connect(self.trigger_save_settings)
+        self.ai_refine_cb.toggled.connect(self.trigger_save_settings)
+        self.gemini_key_edit.textChanged.connect(self.trigger_save_settings)
+        self.ovl_opacity_slider.valueChanged.connect(self.trigger_save_settings)
+        self.ovl_font_slider.valueChanged.connect(self.trigger_save_settings)
+        self.ovl_show_orig_cb.toggled.connect(self.trigger_save_settings)
+        self.ovl_autohide_slider.valueChanged.connect(self.trigger_save_settings)
 
     def load_and_apply_settings(self):
         self._is_loading_settings = True
@@ -1711,6 +2251,62 @@ class MainWindow(QMainWindow):
             
             if web_hp or web_mic:
                 self.sync_web_stream()
+
+            # Cấu hình Chat Dịch & Overlay
+            tr_cfg = self.settings.get("translator_settings", {})
+            self._set_combo_by_data(self.my_src_lang_combo, tr_cfg.get("my_lang", "vi"))
+            self._set_combo_by_data(self.my_dst_lang_combo, tr_cfg.get("my_target_lang", "en"))
+            self.ai_refine_cb.setChecked(tr_cfg.get("ai_refine_enabled", True))
+            self.gemini_key_edit.setText(tr_cfg.get("gemini_api_key", ""))
+
+            game_hk = tr_cfg.get("game_ptt_hotkey", "V")
+            self.wait_game_ptt_cb.setChecked(tr_cfg.get("wait_for_game_ptt", True))
+            self.game_ptt_hotkey_btn.set_hotkey(game_hk)
+            self.hotkey_watcher.set_game_ptt_hotkey(game_hk)
+            self._on_ptt_ui_state("idle")
+
+            self.mute_raw_mic_cb.setChecked(tr_cfg.get("mute_raw_mic_on_ptt", True))
+            self.tts_preview_hp_cb.setChecked(tr_cfg.get("tts_preview_hp", True))
+            self.tts_vol_slider.setValue(int(tr_cfg.get("tts_volume", 100)))
+            self.tts_vol_lbl.setText(f"{self.tts_vol_slider.value()}%")
+
+            ovl_hk = tr_cfg.get("overlay_hotkey", "F9")
+            self.overlay_hotkey_btn.set_hotkey(ovl_hk)
+            self.hotkey_watcher.set_overlay_hotkey(ovl_hk)
+
+            ovl_chat_hk = tr_cfg.get("overlay_chat_hotkey", "F10")
+            self.overlay_chat_hotkey_btn.set_hotkey(ovl_chat_hk)
+            self.hotkey_watcher.set_overlay_chat_hotkey(ovl_chat_hk)
+
+            copy_hk = tr_cfg.get("copy_hotkey", "F7")
+            self.copy_hotkey_btn.set_hotkey(copy_hk)
+            self.hotkey_watcher.set_copy_hotkey(copy_hk)
+
+            speak_hk = tr_cfg.get("speak_hotkey", "F8")
+            self.speak_hotkey_btn.set_hotkey(speak_hk)
+            self.hotkey_watcher.set_speak_hotkey(speak_hk)
+            self._sync_action_hotkey_labels()
+
+            self.ovl_opacity_slider.setValue(int(tr_cfg.get("overlay_opacity", 75)))
+            self.ovl_font_slider.setValue(int(tr_cfg.get("overlay_font_size", 13)))
+            self.ovl_show_orig_cb.setChecked(tr_cfg.get("overlay_show_original", True))
+            self.ovl_autohide_slider.setValue(int(tr_cfg.get("overlay_auto_hide_sec", 12)))
+
+            geom = tr_cfg.get("overlay_geometry", [40, 80, 440, 200])
+            if isinstance(geom, list) and len(geom) == 4:
+                self.overlay.setGeometry(int(geom[0]), int(geom[1]), max(280, int(geom[2])), max(120, int(geom[3])))
+
+            self.overlay.set_locked(tr_cfg.get("overlay_locked", True))
+            self.on_overlay_appearance_changed()
+            self._sync_overlay_buttons()
+
+            if tr_cfg.get("overlay_enabled", False):
+                self.overlay.show()
+            else:
+                self.overlay.hide()
+            self._sync_overlay_buttons()
+
+            self.on_translator_config_changed()
         finally:
             self._is_loading_settings = False
 
@@ -1771,8 +2367,292 @@ class MainWindow(QMainWindow):
         cfg["app_settings"]["minimize_to_tray"] = self.tray_cb.isChecked()
         cfg["app_settings"]["auto_start_mic"] = self.auto_start_mic_cb.isChecked()
         cfg["app_settings"]["current_tab"] = self.tabs.currentIndex()
-        
+
+        # Translator & Overlay Settings
+        tr_cfg = cfg["translator_settings"]
+        for _old_k in (
+            "teammate_enabled", "loopback_device", "teammate_lang", "teammate_target_lang",
+            "loopback_vad", "stt_engine", "tts_voice_gender", "voice_profile",
+            "elevenlabs_api_key", "elevenlabs_voice_id",
+            "ptt_mode", "ptt_hotkey", "groq_api_key",
+        ):
+            tr_cfg.pop(_old_k, None)
+        tr_cfg["my_lang"] = self.my_src_lang_combo.currentData() or "vi"
+        tr_cfg["my_target_lang"] = self.my_dst_lang_combo.currentData() or "en"
+        tr_cfg["tts_volume"] = self.tts_vol_slider.value()
+        tr_cfg["mute_raw_mic_on_ptt"] = self.mute_raw_mic_cb.isChecked()
+        tr_cfg["wait_for_game_ptt"] = self.wait_game_ptt_cb.isChecked()
+        tr_cfg["game_ptt_hotkey"] = self.game_ptt_hotkey_btn.hotkey()
+        tr_cfg["copy_hotkey"] = self.copy_hotkey_btn.hotkey()
+        tr_cfg["speak_hotkey"] = self.speak_hotkey_btn.hotkey()
+        tr_cfg["tts_preview_hp"] = self.tts_preview_hp_cb.isChecked()
+        tr_cfg["gemini_api_key"] = self.gemini_key_edit.text().strip()
+        tr_cfg["ai_refine_enabled"] = self.ai_refine_cb.isChecked()
+        tr_cfg["overlay_enabled"] = self.overlay.isVisible()
+        tr_cfg["overlay_locked"] = self.overlay.is_locked()
+        tr_cfg["overlay_hotkey"] = self.overlay_hotkey_btn.hotkey()
+        tr_cfg["overlay_chat_hotkey"] = self.overlay_chat_hotkey_btn.hotkey()
+        tr_cfg["overlay_opacity"] = self.ovl_opacity_slider.value()
+        tr_cfg["overlay_font_size"] = self.ovl_font_slider.value()
+        tr_cfg["overlay_show_original"] = self.ovl_show_orig_cb.isChecked()
+        tr_cfg["overlay_auto_hide_sec"] = self.ovl_autohide_slider.value()
+        g = self.overlay.geometry()
+        tr_cfg["overlay_geometry"] = [g.x(), g.y(), g.width(), g.height()]
+
         return cfg
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, data_val):
+        for i in range(combo.count()):
+            if combo.itemData(i) == data_val:
+                combo.setCurrentIndex(i)
+                return
+
+    def on_translator_config_changed(self):
+        self.translation_service.gemini_api_key = self.gemini_key_edit.text().strip()
+        self.translation_service.ai_refine_enabled = self.ai_refine_cb.isChecked()
+        self.voice_translator.configure(
+            src_lang=self.my_src_lang_combo.currentData() or "vi",
+            dst_lang=self.my_dst_lang_combo.currentData() or "en",
+            tts_volume=self.tts_vol_slider.value() / 100.0,
+            mute_raw_mic=self.mute_raw_mic_cb.isChecked(),
+            preview_to_headphone=self.tts_preview_hp_cb.isChecked(),
+            wait_for_game_ptt=self.wait_game_ptt_cb.isChecked(),
+            game_ptt_hotkey_label=self.game_ptt_hotkey_btn.hotkey() or "V",
+        )
+
+    def preview_selected_voice(self):
+        self.on_translator_config_changed()
+        dst_lang = self.my_dst_lang_combo.currentData() or "en"
+        self.voice_translator.preview_voice_async(dst_lang)
+
+    def on_tts_vol_changed(self, val):
+        self.tts_vol_lbl.setText(f"{val}%")
+        self.voice_translator.configure(tts_volume=val / 100.0)
+
+    def _on_hotkey_capture_state(self, capturing: bool):
+        self.hotkey_watcher.set_paused(capturing)
+
+    def _on_overlay_hotkey_changed(self, combo: str):
+        self.hotkey_watcher.set_overlay_hotkey(combo)
+        self.trigger_save_settings()
+
+    def _on_overlay_chat_hotkey_changed(self, combo: str):
+        self.hotkey_watcher.set_overlay_chat_hotkey(combo)
+        self.trigger_save_settings()
+
+    def _sync_action_hotkey_labels(self):
+        copy_hk = self.copy_hotkey_btn.hotkey()
+        speak_hk = self.speak_hotkey_btn.hotkey()
+        self.copy_result_btn.setText(f"📋 Copy [{copy_hk}]" if copy_hk else "📋 Copy")
+        self.speak_result_btn.setText(f"🔊 Phát [{speak_hk}]" if speak_hk else "🔊 Phát Mic")
+        self.overlay.set_action_hotkey_labels(copy_hk, speak_hk)
+
+    def _on_copy_hotkey_changed(self, combo: str):
+        self.hotkey_watcher.set_copy_hotkey(combo)
+        self._sync_action_hotkey_labels()
+        self.trigger_save_settings()
+
+    def _on_speak_hotkey_changed(self, combo: str):
+        self.hotkey_watcher.set_speak_hotkey(combo)
+        self._sync_action_hotkey_labels()
+        self.trigger_save_settings()
+
+    def _on_hotkey_copy_triggered(self):
+        text = self.last_result_edit.text().strip() or self.voice_translator.last_translated.strip()
+        if not text:
+            if self.overlay.isVisible():
+                self.overlay.auto_hide_overlay()
+                self._sync_overlay_buttons()
+            self._on_translator_status("⚠️ Chưa có bản dịch để copy.", "#F59E0B")
+            return
+        self._on_copy_requested(text)
+
+    def _on_hotkey_speak_triggered(self):
+        text = self.last_result_edit.text().strip() or self.voice_translator.last_translated.strip()
+        if not text:
+            if self.overlay.isVisible():
+                self.overlay.auto_hide_overlay()
+                self._sync_overlay_buttons()
+            self._on_translator_status("⚠️ Chưa có bản dịch để phát qua Mic.", "#F59E0B")
+            return
+        self._on_speak_requested(text)
+
+    def toggle_overlay_chat(self):
+        self.overlay.toggle_chat_mode()
+        self._sync_overlay_buttons()
+
+    def _on_overlay_chat_submitted(self, text: str):
+        self._hide_overlay_after_speak = False
+        self.on_translator_config_changed()
+        self.voice_translator.translate_text_input(text)
+
+    def _on_tab_chat_submitted(self):
+        text = self.tab_chat_input.text().strip()
+        if not text:
+            return
+        self.tab_chat_input.clear()
+        self._on_overlay_chat_submitted(text)
+
+    def _on_copy_requested(self, text: str):
+        clean = (text or "").strip()
+        if not clean:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(clean)
+        if self.overlay.isVisible():
+            self.overlay.auto_hide_overlay()
+            self._sync_overlay_buttons()
+        self._on_translator_status(f"📋 Đã copy: {clean}", "#38BDF8")
+
+    def _on_speak_requested(self, text: str):
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if self.overlay.isVisible():
+            self._hide_overlay_after_speak = True
+            self.overlay.hide_action_bar()
+        self.on_translator_config_changed()
+        self.voice_translator.speak_text_async(clean)
+
+    def _on_tab_copy_clicked(self):
+        self._on_copy_requested(self.last_result_edit.text().strip())
+
+    def _on_tab_speak_clicked(self):
+        self._on_speak_requested(self.last_result_edit.text().strip())
+
+    def _on_game_ptt_hotkey_changed(self, combo: str):
+        self.hotkey_watcher.set_game_ptt_hotkey(combo)
+        self.voice_translator.configure(game_ptt_hotkey_label=combo or "V")
+        self.trigger_save_settings()
+
+    def _on_game_ptt_pressed(self):
+        if self.wait_game_ptt_cb.isChecked():
+            self.voice_translator.trigger_pending_tts()
+
+    def _on_ptt_ui_state(self, state: str):
+        if state == "translating":
+            self.tab_chat_send_btn.setText("🔄 Đang dịch...")
+            self.tab_chat_send_btn.setStyleSheet(
+                "QPushButton { background-color: #D97706; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 14px; font-weight: bold; font-size: 12px; }"
+            )
+            self.overlay.set_status("🔄 Đang dịch câu vừa gõ...", "#FBBF24")
+        elif state == "translated":
+            self.tab_chat_send_btn.setText("➤ Dịch")
+            self.tab_chat_send_btn.setStyleSheet(
+                "QPushButton { background-color: #10B981; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 14px; font-weight: bold; font-size: 12px; }"
+                "QPushButton:hover { background-color: #059669; }"
+            )
+            self._sync_action_hotkey_labels()
+            c_hk = self.copy_hotkey_btn.hotkey() or "F7"
+            s_hk = self.speak_hotkey_btn.hotkey() or "F8"
+            self.overlay.set_status(f"✨ Bấm [{c_hk}] Copy hoặc [{s_hk}] Phát qua Mic", "#34D399")
+        elif state == "synthesizing":
+            self.speak_result_btn.setText("⏳ Tạo giọng...")
+            self.overlay.set_status("🎙️ Đang tạo giọng đọc...", "#38BDF8")
+        elif state == "ready":
+            game_hk = self.game_ptt_hotkey_btn.hotkey() or "V"
+            self.speak_result_btn.setText(f"✅ Giữ [{game_hk}]")
+            self.overlay.set_status(f"✅ Sẵn sàng! Giữ [{game_hk}] để phát vào Mic", "#38BDF8")
+        elif state == "speaking":
+            self.speak_result_btn.setText("🔊 Đang đọc...")
+            self.overlay.set_status("🔊 Đang phát vào Mic Game...", "#34D399")
+        else:
+            self.tab_chat_send_btn.setText("➤ Dịch")
+            self.tab_chat_send_btn.setStyleSheet(
+                "QPushButton { background-color: #10B981; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 14px; font-weight: bold; font-size: 12px; }"
+                "QPushButton:hover { background-color: #059669; }"
+            )
+            self._sync_action_hotkey_labels()
+            if self._hide_overlay_after_speak:
+                self._hide_overlay_after_speak = False
+                self.overlay.auto_hide_overlay()
+                self._sync_overlay_buttons()
+            elif self.overlay.isVisible():
+                chat_hk = self.overlay_chat_hotkey_btn.hotkey() or "F10"
+                self.overlay.set_status(f"💬 Sẵn sàng (Bấm {chat_hk} để gõ chat)", "#CBD5E1")
+
+    def _on_my_translated(self, original: str, translated: str):
+        self.overlay.add_message("me", original, translated)
+        self.overlay.show_translation_choices(translated)
+        t = time.strftime("%H:%M:%S")
+        self.trans_log_box.append(f"[{t}] [Bạn] {translated}  ({original})")
+        self.last_result_edit.setText(translated)
+
+    def _on_translator_status(self, msg: str, color: str):
+        self.translator_status_lbl.setText(f"● {msg}")
+        self.translator_status_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 500;")
+        if self.overlay.isVisible():
+            self.overlay.set_status(msg, color)
+
+    def toggle_overlay_visibility(self):
+        if self.overlay.isVisible():
+            self.overlay.hide()
+        else:
+            self.overlay.show()
+            self.overlay.set_locked(self.overlay.is_locked())
+        self._sync_overlay_buttons()
+        self.trigger_save_settings()
+
+    def toggle_overlay_lock(self):
+        new_locked = not self.overlay.is_locked()
+        self.overlay.set_locked(new_locked)
+        if not new_locked and not self.overlay.isVisible():
+            self.overlay.show()
+        self._sync_overlay_buttons()
+        self.trigger_save_settings()
+
+    def _sync_overlay_buttons(self):
+        if self.overlay.isVisible():
+            self.overlay_toggle_btn.setText("🙈 Ẩn Overlay")
+            self.overlay_toggle_btn.setStyleSheet(
+                "QPushButton { background-color: #059669; color: #FFFFFF; border: none; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+                "QPushButton:hover { background-color: #047857; }"
+            )
+        else:
+            self.overlay_toggle_btn.setText("🖥️ Hiện Overlay")
+            self.overlay_toggle_btn.setStyleSheet(
+                "QPushButton { background-color: #334155; color: #F8FAFC; border: none; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+                "QPushButton:hover { background-color: #475569; }"
+            )
+
+        if self.overlay.is_locked():
+            self.overlay_lock_btn.setText("🔒 Đang Khóa (Xuyên chuột)")
+            self.overlay_lock_btn.setStyleSheet(
+                "QPushButton { background-color: #1E293B; color: #38BDF8; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+            )
+        else:
+            self.overlay_lock_btn.setText("🔓 Đang Mở khóa (Kéo chỉnh)")
+            self.overlay_lock_btn.setStyleSheet(
+                "QPushButton { background-color: #D97706; color: #FFFFFF; border: 1px solid #F59E0B; border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
+            )
+
+    def on_overlay_appearance_changed(self):
+        op = self.ovl_opacity_slider.value()
+        fs = self.ovl_font_slider.value()
+        ah = self.ovl_autohide_slider.value()
+        show_orig = self.ovl_show_orig_cb.isChecked()
+        self.ovl_opacity_lbl.setText(f"{op}%")
+        self.ovl_font_lbl.setText(f"{fs}px")
+        self.ovl_autohide_lbl.setText("Luôn hiện" if ah == 0 else f"{ah}s")
+        self.overlay.set_appearance(
+            opacity_percent=op,
+            font_size=fs,
+            show_original=show_orig,
+            auto_hide_sec=ah,
+        )
+
+    def _on_overlay_geometry_changed(self, x: int, y: int, w: int, h: int):
+        self.trigger_save_settings()
+
+    def reset_overlay_position(self):
+        self.overlay.setGeometry(40, 80, 440, 200)
+        self.trigger_save_settings()
+
+    def clear_translation_history(self):
+        self.trans_log_box.clear()
+        self.overlay.clear_messages()
 
     def _do_save_settings(self):
         if getattr(self, '_is_loading_settings', False):
@@ -1788,18 +2668,41 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Khôi phục mặc định",
-            "Bạn có chắc muốn đặt lại toàn bộ cài đặt về trạng thái ban đầu?",
+            "Bạn có chắc muốn đặt lại toàn bộ cài đặt về trạng thái ban đầu?\n(API Key Gemini sẽ được giữ nguyên)",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
+            was_running = self.engine.is_running
+            saved_gemini = self.gemini_key_edit.text().strip()
+
+            self.engine.stop_web_passthrough()
+            if was_running:
+                self.stop_audio()
+
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+
             self.settings = copy.deepcopy(DEFAULT_SETTINGS)
+            if saved_gemini:
+                self.settings["translator_settings"]["gemini_api_key"] = saved_gemini
+
             self._is_loading_settings = True
             try:
                 self.refresh_devices()
                 self.load_and_apply_settings()
+                self.toggle_denoise(self.denoise_cb.isChecked())
+                self.change_noise_gate(self.gate_slider.value())
+                self.change_gain(self.gain_slider.value())
             finally:
                 self._is_loading_settings = False
+
             self.save_settings_immediately()
+            if was_running or self.auto_start_mic_cb.isChecked():
+                self.start_audio()
+
             QMessageBox.information(self, "Đã đặt lại", "Đã khôi phục toàn bộ cài đặt về mặc định thành công!")
 
 def main():
@@ -1855,7 +2758,7 @@ def main():
     else:
         window.show()
         if window.auto_start_mic_cb.isChecked():
-            QTimer.singleShot(600, window.start_audio)
+            QTimer.singleShot(150, window.start_audio)
         
     sys.exit(app.exec())
 

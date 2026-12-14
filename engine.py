@@ -166,36 +166,36 @@ except Exception:
     def get_audio_endpoints_fingerprint():
         return ()
 
-def find_sd_output_device_by_name(name, preferred_hostapi=2):
-    """Tìm sounddevice ID theo tên thiết bị, ưu tiên preferred_hostapi (WASAPI = 2).
-    Nếu không tìm thấy ở lần đầu (ví dụ tai nghe Bluetooth vừa kết nối), tự động refresh cache sounddevice."""
+def find_sd_output_device_by_name(name, preferred_hostapi=2, exclude_virtual=True):
+    """Tìm sounddevice ID theo tên thiết bị từ cache hiện tại (KHÔNG gọi sd._terminate() để tránh làm sập stream đang chạy)."""
     if not name:
         return None
     name_clean = name.strip().lower()
-    for attempt in range(2):
-        try:
-            devices = sd.query_devices()
-            # Thử tìm cùng hostapi được ưu tiên
-            if preferred_hostapi is not None:
-                for idx, d in enumerate(devices):
-                    if d['max_output_channels'] > 0 and d['hostapi'] == preferred_hostapi:
-                        d_name = d['name'].strip().lower()
-                        if d_name == name_clean or d_name in name_clean or name_clean in d_name:
-                            return idx
-            # Tìm trên bất kỳ hostapi nào
+    _virt = ("cable", "line 1", "virtual audio")
+    try:
+        devices = sd.query_devices()
+        # Thử tìm cùng hostapi được ưu tiên
+        if preferred_hostapi is not None:
             for idx, d in enumerate(devices):
-                if d['max_output_channels'] > 0:
+                if d['max_output_channels'] > 0 and d['hostapi'] == preferred_hostapi:
                     d_name = d['name'].strip().lower()
+                    if exclude_virtual and any(v in d_name for v in _virt):
+                        continue
                     if d_name == name_clean or d_name in name_clean or name_clean in d_name:
                         return idx
-        except Exception:
-            pass
-        if attempt == 0:
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                pass
+        # Tìm trên bất kỳ hostapi nào (bỏ qua WDM-KS)
+        hostapis = sd.query_hostapis()
+        for idx, d in enumerate(devices):
+            if d['max_output_channels'] > 0:
+                if 'wdm-ks' in hostapis[d['hostapi']]['name'].lower():
+                    continue
+                d_name = d['name'].strip().lower()
+                if exclude_virtual and any(v in d_name for v in _virt):
+                    continue
+                if d_name == name_clean or d_name in name_clean or name_clean in d_name:
+                    return idx
+    except Exception:
+        pass
     return None
 
 class AudioRingBuffer:
@@ -293,12 +293,8 @@ class AudioEngine:
         self._hp_d = np.empty(self.frame_size, dtype=np.float64)
         self._zero_frame = np.zeros(self.frame_size, dtype=np.float32)
         self._web_chunk_buf = np.zeros(self.frame_size, dtype=np.float32)
-        
-        # Loopback / Monitor (nghe lại giọng qua tai nghe/loa)
-        self.monitor_enabled = False
-        self.monitor_device_id = None
-        self.monitor_stream = None
-        
+        self._web_mono_tmp = np.zeros((self.frame_size, 2), dtype=np.float32)
+
         # RNNoise C pointer
         self.rnnoise_state = None
         
@@ -309,9 +305,8 @@ class AudioEngine:
 
         # Web / Youtube / Browser Pass-Through (2 Kênh A & B Chống Vọng Tuyệt Đối)
         self.web_passthrough_enabled = False
-        self.web_cable_stream = None     # Stream đọc từ Cáp A và phát vào tai nghe của bạn
-        self.web_input_stream = None     # Fallback stream thu âm từ Cáp A
-        self.web_output_stream = None    # Fallback stream phát ra tai nghe
+        self.web_input_stream = None     # Stream thu âm từ Cáp A (Line 1)
+        self.web_output_stream = None    # Stream phát ra tai nghe / loa thật
         self.headphone_music_enabled = True # Bật/tắt nghe nhạc ở tai nghe của bạn (độc lập với Discord)
         self.headphone_music_volume = 0.5 # Âm lượng nhạc phát ra tai bạn
         self.web_to_mic_volume = 0.5     # Âm lượng nhạc trộn vào mic cho bạn bè nghe
@@ -320,10 +315,6 @@ class AudioEngine:
         # Bộ đệm vòng Ring Buffer hiệu năng cao, C-array memory contiguous, 0% CPU, zero-allocations
         self.web_music_buffer = AudioRingBuffer(capacity=9600, channels=1)
         self.web_hp_buffer = AudioRingBuffer(capacity=9600, channels=2)
-        self.web_music_fifo = deque()
-        self.web_music_lock = threading.Lock()
-        self.web_hp_fifo = deque()
-        self.web_hp_lock = threading.Lock()
         self.web_in_dev_id = None
         self.web_out_dev_id = None
         self.web_req_out_dev_id = None
@@ -456,6 +447,26 @@ class AudioEngine:
             return None
 
         return _match_mme(input_device_id, True), _match_mme(output_device_id, False)
+
+    @staticmethod
+    def _find_mme_output_device(orig_id):
+        """Tìm thiết bị Output tương ứng trên MME để Windows tự resample khi WASAPI từ chối 48kHz (vd: loa/Bluetooth 44.1kHz)."""
+        try:
+            devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
+            mme_id = next((i for i, h in enumerate(hostapis) if 'mme' in h['name'].lower()), None)
+            if mme_id is None or orig_id is None or not (0 <= orig_id < len(devices)):
+                return None
+            orig_name = str(devices[orig_id]['name']).strip().lower()
+            for idx, dev in enumerate(devices):
+                if dev['hostapi'] != mme_id or dev['max_output_channels'] <= 0:
+                    continue
+                cand = str(dev['name']).strip().lower()
+                if cand == orig_name or cand in orig_name or orig_name in cand:
+                    return idx
+        except Exception:
+            pass
+        return None
 
     def start(self, input_device_id=None, output_device_id=None):
         """Bắt đầu luồng lọc âm thời gian thực với chế độ phục hồi tự động"""
@@ -655,26 +666,45 @@ class AudioEngine:
             hostapi_info = sd.query_hostapis(cable_hostapi)
 
             # Hỗ trợ chế độ "default" (tự động theo thiết bị mặc định của Windows thời gian thực)
+            _virt = ("cable", "line 1", "virtual")
             if headphone_id == "default" or headphone_id is None:
                 actual_out_id = None
                 _, def_name = get_windows_default_playback()
                 if def_name:
-                    actual_out_id = find_sd_output_device_by_name(def_name, preferred_hostapi=cable_hostapi)
+                    actual_out_id = find_sd_output_device_by_name(
+                        def_name, preferred_hostapi=cable_hostapi, exclude_virtual=True
+                    )
 
                 if actual_out_id is None or actual_out_id < 0:
                     try:
                         d_id = hostapi_info.get('default_output_device', -1)
                         if d_id is not None and d_id >= 0:
-                            actual_out_id = d_id
+                            d_low = sd.query_devices(d_id)['name'].strip().lower()
+                            if not any(v in d_low for v in _virt):
+                                actual_out_id = d_id
                     except Exception:
                         pass
                 if actual_out_id is None or actual_out_id < 0:
+                    # Tìm thiết bị phát vật lý đầu tiên (tuyệt đối không fallback nhầm sang cáp ảo Line 1 / CABLE Input)
                     try:
-                        actual_out_id = sd.default.device[1]
+                        all_devs = sd.query_devices()
+                        all_apis = sd.query_hostapis()
+                        for d_idx in hostapi_info.get('devices', []):
+                            d = all_devs[d_idx]
+                            if d['max_output_channels'] > 0 and not any(v in d['name'].lower() for v in _virt):
+                                actual_out_id = d_idx
+                                break
+                        if actual_out_id is None or actual_out_id < 0:
+                            for d_idx, d in enumerate(all_devs):
+                                if 'wdm-ks' in all_apis[d['hostapi']]['name'].lower():
+                                    continue
+                                if d['max_output_channels'] > 0 and not any(v in d['name'].lower() for v in _virt):
+                                    actual_out_id = d_idx
+                                    break
                     except Exception:
-                        actual_out_id = -1
+                        actual_out_id = None
                 if actual_out_id is None or actual_out_id < 0:
-                    return False, "Không tìm thấy thiết bị phát âm thanh mặc định của Windows"
+                    return False, "Không tìm thấy loa/tai nghe vật lý đang hoạt động"
             else:
                 actual_out_id = headphone_id
                 # Nếu headphone_id khác hostapi với cable_output_id, tìm thiết bị tương đương cùng hostapi
@@ -693,11 +723,7 @@ class AudioEngine:
                     pass
 
             in_info = sd.query_devices(cable_output_id)
-            try:
-                out_info = sd.query_devices(actual_out_id)
-            except Exception:
-                actual_out_id = sd.default.device[1]
-                out_info = sd.query_devices(actual_out_id)
+            out_info = sd.query_devices(actual_out_id)
                 
             in_ch = min(2, max(1, in_info.get('max_input_channels', 1)))
             out_ch = min(2, max(1, out_info.get('max_output_channels', 2)))
@@ -719,7 +745,7 @@ class AudioEngine:
                 latency='high'
             )
             
-            # Mở output stream ra tai nghe / loa với latency='high' chống rè
+            # Mở output stream ra tai nghe / loa với latency='high' chống rè (fallback MME nếu Bluetooth/loa ở 44.1kHz)
             if actual_out_id is not None and actual_out_id >= 0:
                 try:
                     self.web_output_stream = sd.OutputStream(
@@ -733,15 +759,32 @@ class AudioEngine:
                     )
                     self.web_output_stream.start()
                 except Exception:
-                    self.web_output_stream = sd.OutputStream(
-                        samplerate=self.sample_rate,
-                        blocksize=self.frame_size,
-                        device=actual_out_id,
-                        channels=out_ch,
-                        dtype=np.float32,
-                        callback=self._web_out_callback
-                    )
-                    self.web_output_stream.start()
+                    try:
+                        self.web_output_stream = sd.OutputStream(
+                            samplerate=self.sample_rate,
+                            blocksize=self.frame_size,
+                            device=actual_out_id,
+                            channels=out_ch,
+                            dtype=np.float32,
+                            callback=self._web_out_callback
+                        )
+                        self.web_output_stream.start()
+                    except Exception:
+                        mme_out_id = self._find_mme_output_device(actual_out_id)
+                        if mme_out_id is None:
+                            raise
+                        mme_ch = min(2, max(1, sd.query_devices(mme_out_id).get('max_output_channels', 2)))
+                        self.web_output_stream = sd.OutputStream(
+                            samplerate=self.sample_rate,
+                            blocksize=self.frame_size,
+                            device=mme_out_id,
+                            channels=mme_ch,
+                            dtype=np.float32,
+                            callback=self._web_out_callback,
+                            latency='high'
+                        )
+                        self.web_output_stream.start()
+                        self.web_out_dev_id = mme_out_id
                     
             self.web_input_stream.start()
             return True, "Đã kích hoạt chế độ nghe nhạc Web"
@@ -755,14 +798,7 @@ class AudioEngine:
         self.web_in_dev_id = None
         self.web_out_dev_id = None
         self.web_req_out_dev_id = None
-        if self.web_cable_stream:
-            try:
-                self.web_cable_stream.stop()
-                self.web_cable_stream.close()
-            except Exception:
-                pass
-            self.web_cable_stream = None
-            
+
         if self.web_input_stream:
             try:
                 self.web_input_stream.stop()
@@ -781,10 +817,6 @@ class AudioEngine:
             
         self.web_music_buffer.clear()
         self.web_hp_buffer.clear()
-        with self.web_music_lock:
-            self.web_music_fifo.clear()
-        with self.web_hp_lock:
-            self.web_hp_fifo.clear()
 
     def _web_in_callback(self, indata, frames, time_info, status):
         try:
@@ -823,49 +855,9 @@ class AudioEngine:
                 self.web_hp_buffer.read(outdata, frames)
                 outdata *= hp_vol
             else:
-                temp = np.zeros((frames, 2), dtype=np.float32)
+                temp = self._web_mono_tmp[:frames] if frames <= len(self._web_mono_tmp) else np.zeros((frames, 2), dtype=np.float32)
                 self.web_hp_buffer.read(temp, frames)
                 outdata[:, 0] = (temp[:, 0] + temp[:, 1]) * 0.5 * hp_vol
-        except Exception:
-            outdata.fill(0)
-
-    def _web_passthrough_callback(self, indata, outdata, frames, time_info, status):
-        """Phát âm thanh từ Kênh A (Line 1):
-           1. Phát ra Tai nghe thật của bạn (nếu headphone_music_enabled = True)
-           2. Lưu buffer vào RingBuffer mượt mà để luồng Mic Kênh B trộn gửi sang Discord (nếu web_music_to_mic = True)
-        """
-        try:
-            if not self.web_passthrough_enabled:
-                outdata.fill(0)
-                return
-                
-            if indata.shape[1] >= 2:
-                left = indata[:, 0]
-                right = indata[:, 1]
-                mono_music = (left + right) * 0.5
-            else:
-                left = indata[:, 0]
-                right = indata[:, 0]
-                mono_music = left
-                
-            # 1. Phát ra Tai nghe thật của bạn (CHỈ KHI BẬT TÙY CHỌN PHÁT RA TAI NGHE)
-            if self.headphone_music_enabled:
-                hp_vol = self.headphone_music_volume
-                if self.auto_ducking_enabled:
-                    hp_vol *= self.current_ducking_gain
-                if outdata.shape[1] >= 2:
-                    outdata[:, 0] = left * hp_vol
-                    outdata[:, 1] = right * hp_vol
-                else:
-                    outdata[:, 0] = mono_music * hp_vol
-            else:
-                outdata.fill(0) # Tai bạn hoàn toàn im lặng, không bị phân tâm
-                
-            # 2. Đẩy các mẫu âm thanh liên tục vào AudioRingBuffer hiệu năng cao
-            if self.web_music_to_mic:
-                self.web_music_buffer.write(mono_music)
-            else:
-                self.web_music_buffer.clear()
         except Exception:
             outdata.fill(0)
 

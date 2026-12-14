@@ -117,7 +117,7 @@ DEFAULT_SETTINGS = {
         "web_to_hp": False,       # Phát ra tai nghe / loa
         "web_to_mic": False,      # Trộn vào mic Discord / Game
         "ducking": False,         # Tự hạ nhạc khi nói
-        "hp_volume": 50,          # Âm lượng trong tai (0..100)
+        "hp_volume": 100,         # Âm lượng trong tai (0..100, mặc định 100% âm gốc)
         "discord_volume": 50      # Âm lượng gửi vào mic (0..100)
     },
     "app_settings": {
@@ -243,12 +243,12 @@ CHECK_ICON_PATH = ensure_check_icon()
 
 TAB_MODERN_STYLE = f"""
 QMainWindow {{
-    background-color: #0B0D13;
+    background-color: #0B1120;
 }}
 
 QWidget {{
-    color: #E2E8F0;
-    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: #F8FAFC;
+    font-family: 'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 12px;
 }}
 
@@ -256,7 +256,7 @@ QWidget {{
 QLabel#headerTitle {{
     font-size: 17px;
     font-weight: 700;
-    color: #FFFFFF;
+    color: #F8FAFC;
     letter-spacing: 0.2px;
 }}
 
@@ -265,21 +265,43 @@ QLabel#headerSub {{
     color: #94A3B8;
 }}
 
-/* TabWidget Styles */
+QLabel#statusPillOff {{
+    background-color: #1E293B;
+    color: #CBD5E1;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    padding: 0px 10px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}}
+
+QLabel#statusPillOn {{
+    background-color: #064E3B;
+    color: #6EE7B7;
+    border: 1px solid #10B981;
+    border-radius: 12px;
+    padding: 0px 10px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}}
+
+/* TabWidget Styles (Swiss Dark Studio) */
 QTabWidget::pane {{
-    border: 1px solid #222634;
-    background-color: #12141C;
-    border-radius: 10px;
+    border: 1px solid #1E293B;
+    background-color: #0F172A;
+    border-radius: 12px;
     top: -1px;
 }}
 
 QTabBar::tab {{
-    background: #171923;
+    background: #111827;
     color: #94A3B8;
-    border: 1px solid #222634;
+    border: 1px solid #1E293B;
     border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
     padding: 8px 18px;
     font-size: 12px;
     font-weight: 600;
@@ -287,15 +309,15 @@ QTabBar::tab {{
 }}
 
 QTabBar::tab:selected {{
-    background: #12141C;
-    color: #FFFFFF;
-    border-color: #5865F2;
-    border-bottom: 2px solid #12141C;
+    background: #0F172A;
+    color: #F8FAFC;
+    border-color: #3B82F6;
+    border-bottom: 2px solid #0F172A;
 }}
 
 QTabBar::tab:hover:!selected {{
-    background: #202433;
-    color: #E2E8F0;
+    background: #1E293B;
+    color: #F8FAFC;
 }}
 
 /* Scroll Area */
@@ -307,19 +329,19 @@ QScrollArea {{
 QScrollBar:vertical {{
     border: none;
     background: transparent;
-    width: 5px;
-    margin: 0px;
-    border-radius: 2px;
+    width: 6px;
+    margin: 2px 0px;
+    border-radius: 3px;
 }}
 
 QScrollBar::handle:vertical {{
-    background: #2E364E;
-    border-radius: 2px;
-    min-height: 20px;
+    background: #334155;
+    border-radius: 3px;
+    min-height: 24px;
 }}
 
 QScrollBar::handle:vertical:hover {{
-    background: #5865F2;
+    background: #3B82F6;
 }}
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
@@ -330,19 +352,19 @@ QWidget#tabScrollContent {{
     background: transparent;
 }}
 
-/* Group Container Inside Tabs */
+/* Studio Cards */
 QFrame.innerGroup {{
-    background-color: #171A24;
-    border: 1px solid #222634;
-    border-radius: 10px;
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 12px;
 }}
 
 QLabel.groupTitle {{
     font-size: 10px;
     font-weight: 700;
-    color: #818CF8;
+    color: #60A5FA;
     text-transform: uppercase;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.7px;
     margin-bottom: 2px;
 }}
 
@@ -353,24 +375,24 @@ QLabel.fieldLabel {{
 }}
 
 QLabel.hintLabel {{
-    color: #64748B;
+    color: #94A3B8;
     font-size: 10px;
 }}
 
-/* ComboBox */
+/* ComboBox & Inputs */
 QComboBox {{
-    background-color: #11131A;
-    border: 1px solid #292E3E;
-    border-radius: 6px;
-    padding: 4px 10px;
-    color: #FFFFFF;
+    background-color: #0B1120;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 5px 10px;
+    color: #F8FAFC;
     font-size: 12px;
     min-height: 24px;
 }}
 
-QComboBox:hover {{
-    border-color: #5865F2;
-    background-color: #141720;
+QComboBox:hover, QComboBox:focus {{
+    border-color: #3B82F6;
+    background-color: #0F172A;
 }}
 
 QComboBox::drop-down {{
@@ -381,11 +403,11 @@ QComboBox::drop-down {{
 }}
 
 QComboBox QAbstractItemView {{
-    background-color: #141722;
-    border: 1px solid #2C3246;
-    selection-background-color: #4F46E5;
+    background-color: #0F172A;
+    border: 1px solid #334155;
+    selection-background-color: #2563EB;
     selection-color: #FFFFFF;
-    color: #E2E8F0;
+    color: #F8FAFC;
     padding: 4px;
     outline: 0;
     border-radius: 6px;
@@ -393,77 +415,77 @@ QComboBox QAbstractItemView {{
 
 /* Buttons */
 QPushButton {{
-    border-radius: 6px;
+    border-radius: 7px;
     font-weight: 600;
     font-size: 11px;
     outline: none;
 }}
 
 QPushButton#refreshBtn {{
-    background-color: #171A24;
-    border: 1px solid #292E3E;
-    color: #94A3B8;
-    padding: 5px 12px;
+    background-color: #1E293B;
+    border: 1px solid #334155;
+    color: #CBD5E1;
+    padding: 6px 12px;
     font-size: 11px;
     font-weight: 600;
-    border-radius: 6px;
+    border-radius: 7px;
 }}
 
 QPushButton#refreshBtn:hover {{
-    background-color: #222635;
-    color: #FFFFFF;
-    border-color: #5865F2;
+    background-color: #334155;
+    color: #F8FAFC;
+    border-color: #3B82F6;
 }}
 
 QPushButton#vbcableBtn {{
-    background-color: #0E2A24;
-    border: 1px solid #14534A;
-    color: #2DD4BF;
+    background-color: #064E3B;
+    border: 1px solid #10B981;
+    color: #A7F3D0;
     font-size: 11px;
     font-weight: 600;
-    padding: 5px 12px;
-    border-radius: 6px;
+    padding: 6px 12px;
+    border-radius: 7px;
 }}
 
 QPushButton#vbcableBtn:hover {{
-    background-color: #133D34;
-    border-color: #2DD4BF;
-    color: #5EEAD4;
+    background-color: #047857;
+    border-color: #34D399;
+    color: #FFFFFF;
 }}
 
 QPushButton#actionBtn {{
-    background-color: #1C202C;
-    border: 1px solid #2D3448;
-    color: #C7D2FE;
+    background-color: #1E293B;
+    border: 1px solid #334155;
+    color: #93C5FD;
     font-size: 11px;
     font-weight: 600;
-    padding: 5px 12px;
-    border-radius: 6px;
+    padding: 6px 12px;
+    border-radius: 7px;
 }}
 
 QPushButton#actionBtn:hover {{
-    background-color: #252B3C;
-    border-color: #5865F2;
+    background-color: #334155;
+    border-color: #3B82F6;
     color: #FFFFFF;
 }}
 
 QPushButton#startBtn {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4F46E5, stop:1 #6366F1);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2563EB, stop:1 #3B82F6);
     color: #FFFFFF;
     font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.4px;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 
 QPushButton#startBtn:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4338CA, stop:1 #4F46E5);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1D4ED8, stop:1 #2563EB);
 }}
 
 QPushButton#startBtn:disabled {{
-    background-color: #151821;
-    color: #475569;
+    background: #1E293B;
+    color: #64748B;
 }}
 
 QPushButton#stopBtn {{
@@ -473,7 +495,7 @@ QPushButton#stopBtn {{
     font-weight: 700;
     letter-spacing: 0.4px;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 
 QPushButton#stopBtn:hover {{
@@ -481,8 +503,8 @@ QPushButton#stopBtn:hover {{
 }}
 
 QPushButton#stopBtn:disabled {{
-    background-color: #151821;
-    color: #475569;
+    background-color: #1E293B;
+    color: #64748B;
 }}
 
 /* CheckBox */
@@ -491,64 +513,64 @@ QCheckBox {{
     font-weight: 600;
     color: #E2E8F0;
     font-size: 11px;
-    padding: 1px 0px;
+    padding: 2px 0px;
 }}
 
 QCheckBox::indicator {{
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid #333A4D;
-    background-color: #11131A;
+    border: 1px solid #475569;
+    background-color: #0B1120;
 }}
 
 QCheckBox::indicator:hover {{
-    border-color: #5865F2;
-    background-color: #181B24;
+    border-color: #3B82F6;
+    background-color: #1E293B;
 }}
 
 QCheckBox::indicator:checked {{
-    background-color: #5865F2;
-    border-color: #5865F2;
+    background-color: #2563EB;
+    border-color: #3B82F6;
     image: url("{CHECK_ICON_PATH}");
 }}
 
 /* Sliders */
 QSlider::groove:horizontal {{
-    height: 5px;
-    background: #242938;
-    border-radius: 2px;
+    height: 6px;
+    background: #1E293B;
+    border-radius: 3px;
 }}
 
 QSlider::sub-page:horizontal {{
-    background: #5865F2;
-    border-radius: 2px;
+    background: #3B82F6;
+    border-radius: 3px;
 }}
 
 QSlider::handle:horizontal {{
-    background: #FFFFFF;
-    border: 2px solid #5865F2;
-    width: 14px;
-    height: 14px;
+    background: #F8FAFC;
+    border: 2px solid #3B82F6;
+    width: 15px;
+    height: 15px;
     margin: -5px 0;
-    border-radius: 7px;
+    border-radius: 8px;
 }}
 
 QSlider::handle:horizontal:hover {{
-    border-color: #818CF8;
-    background: #F8FAFC;
+    border-color: #60A5FA;
+    background: #FFFFFF;
 }}
 
 /* VU Meters */
 QProgressBar {{
-    border: none;
-    border-radius: 3px;
-    background-color: #11131A;
-    height: 9px;
+    border: 1px solid #1E293B;
+    border-radius: 4px;
+    background-color: #0B1120;
+    height: 10px;
 }}
 
 QProgressBar::chunk {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5865F2, stop:0.75 #10B981, stop:1 #F59E0B);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10B981, stop:0.65 #3B82F6, stop:1 #F59E0B);
     border-radius: 3px;
 }}
 """
@@ -568,10 +590,12 @@ class _NoWheelFilter(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, defer_audio_start: bool = False):
         super().__init__()
+        self._defer_audio_start = defer_audio_start
+        self._dark_titlebar_applied = False
         self.setWindowTitle("AI Mic Noise Canceller (Discord Krisp Style)")
-        self.setFixedSize(600, 725)
+        self.setFixedSize(600, 735)
         self.setStyleSheet(TAB_MODERN_STYLE)
         
         if os.path.exists(ICON_PATH):
@@ -657,11 +681,17 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(2)
         
         title_lbl = QLabel("🎙️ AI Mic Noise Canceller", objectName="headerTitle")
-        sub_lbl = QLabel("Lọc tạp âm AI • Chống vọng tiếng khi nghe nhạc", objectName="headerSub")
+        sub_lbl = QLabel("Lọc tạp âm AI • Chống vọng nhạc Web", objectName="headerSub")
         title_box.addWidget(title_lbl)
         title_box.addWidget(sub_lbl)
         header_layout.addLayout(title_box)
         header_layout.addStretch()
+
+        self.header_status_pill = QLabel("● ĐANG TẠM DỪNG")
+        self.header_status_pill.setObjectName("statusPillOff")
+        self.header_status_pill.setFixedHeight(24)
+        self.header_status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header_layout.addWidget(self.header_status_pill, alignment=Qt.AlignmentFlag.AlignVCenter)
         
         btn_box = QHBoxLayout()
         btn_box.setSpacing(6)
@@ -1379,7 +1409,7 @@ class MainWindow(QMainWindow):
         layout_tab_tr.addWidget(group_log)
         layout_tab_tr.addStretch()
 
-        self.tabs.addTab(create_tab_scroll(tab_translator), "🌐 Chat Dịch & Overlay")
+        self.tabs.addTab(create_tab_scroll(tab_translator), "🌐 Chat Dịch && Overlay")
         
         main_layout.addWidget(self.tabs, stretch=1)
         
@@ -1545,9 +1575,8 @@ class MainWindow(QMainWindow):
             out_dead = hp_on and (
                 (self.engine.web_output_stream is None) or (not getattr(self.engine.web_output_stream, 'active', False))
             )
-            cable_dead = (self.engine.web_cable_stream is not None) and (not getattr(self.engine.web_cable_stream, 'active', False))
-            
-            if in_dead or out_dead or cable_dead or not self.engine.web_passthrough_enabled:
+
+            if in_dead or out_dead or not self.engine.web_passthrough_enabled:
                 self.sync_web_stream()
 
     def _retry_start_mic(self):
@@ -1633,6 +1662,20 @@ class MainWindow(QMainWindow):
         self.tray.activated.connect(self.on_tray_activated)
         self.tray.show()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._dark_titlebar_applied:
+            self._dark_titlebar_applied = True
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    val = ctypes.c_int(1)
+                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)
+                    )
+            except Exception:
+                pass
+
     def show_window(self):
         self.showNormal()
         self.raise_()
@@ -1671,6 +1714,10 @@ class MainWindow(QMainWindow):
 
     def quit_application(self):
         self.save_settings_immediately()
+        try:
+            self.device_watch_timer.stop()
+        except Exception:
+            pass
         try:
             self.hotkey_watcher.stop()
         except Exception:
@@ -1760,8 +1807,9 @@ class MainWindow(QMainWindow):
                         target_in_idx = idx
 
                 n_low = name.lower()
-                # Ưu tiên tìm Microphone thật (Microphone Array, Realtek Mic, Intel Mic)
-                if ('mic' in n_low or 'array' in n_low) and 'cable' not in n_low and 'line' not in n_low and real_mic_idx == -1:
+                # Ưu tiên tìm Microphone thật (tránh chọn nhầm Mic Bluetooth HFP 8kHz gây mất tiếng nghe nhạc A2DP)
+                is_bt_hfp = ('headset' in n_low or 'hands-free' in n_low or 'hfp' in n_low or float(dev.get('samplerate', 48000)) <= 16000)
+                if ('mic' in n_low or 'array' in n_low) and 'cable' not in n_low and 'line' not in n_low and not is_bt_hfp and real_mic_idx == -1:
                     real_mic_idx = idx
                     
             if target_in_idx != -1:
@@ -1968,7 +2016,7 @@ class MainWindow(QMainWindow):
                     _, def_name = get_windows_default_playback()
                     if def_name and music_in_id is not None:
                         cable_hostapi = sd.query_devices(music_in_id)['hostapi']
-                        curr_def = find_sd_output_device_by_name(def_name, preferred_hostapi=cable_hostapi)
+                        curr_def = find_sd_output_device_by_name(def_name, preferred_hostapi=cable_hostapi, exclude_virtual=True)
                         if curr_def is not None and self.engine.web_out_dev_id != curr_def:
                             need_restart = True
                 except Exception:
@@ -1977,14 +2025,12 @@ class MainWindow(QMainWindow):
             if need_restart:
                 success, msg = self.engine.start_web_passthrough(music_in_id, hp_id)
                 if not success:
-                    # Nếu thiết bị mới (tai nghe Bluetooth/USB) đang trong quá trình nhận diện hoặc bận,
-                    # TUYỆT ĐỐI KHÔNG tự động hủy chọn checkbox của người dùng và KHÔNG hiện dialog chặn đứng app!
-                    # Lên lịch tự động thử lại êm dịu sau 1.5 giây
+                    # Nếu thiết bị mới (tai nghe Bluetooth/USB) đang khởi động sau boot, thử lại tối đa 10 lần (20 giây)
                     if not hasattr(self, '_web_sync_retry_count'):
                         self._web_sync_retry_count = 0
-                    if self._web_sync_retry_count < 3:
+                    if self._web_sync_retry_count < 10:
                         self._web_sync_retry_count += 1
-                        QTimer.singleShot(1500, self.sync_web_stream)
+                        QTimer.singleShot(2000, self.sync_web_stream)
                     else:
                         self._web_sync_retry_count = 0
                 else:
@@ -2126,6 +2172,11 @@ class MainWindow(QMainWindow):
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
             self._autostart_retries = 0
+            if hasattr(self, 'header_status_pill'):
+                self.header_status_pill.setText("● ĐANG LỌC ÂM")
+                self.header_status_pill.setObjectName("statusPillOn")
+                self.header_status_pill.style().unpolish(self.header_status_pill)
+                self.header_status_pill.style().polish(self.header_status_pill)
         else:
             if not self.isVisible() and getattr(self, '_autostart_retries', 0) < 3:
                 self._autostart_retries = getattr(self, '_autostart_retries', 0) + 1
@@ -2152,6 +2203,11 @@ class MainWindow(QMainWindow):
         self.engine.stop()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        if hasattr(self, 'header_status_pill'):
+            self.header_status_pill.setText("● ĐANG TẠM DỪNG")
+            self.header_status_pill.setObjectName("statusPillOff")
+            self.header_status_pill.style().unpolish(self.header_status_pill)
+            self.header_status_pill.style().polish(self.header_status_pill)
         self.in_meter.setValue(0)
         self.out_meter.setValue(0)
         self.speech_indicator.setText("● Phát hiện giọng nói: 0%")
@@ -2230,8 +2286,8 @@ class MainWindow(QMainWindow):
             self.gate_slider.setValue(int(mic_cfg.get("noise_gate", 10)))
             self.gain_slider.setValue(int(mic_cfg.get("gain", 100)))
             
-            # Cấu hình Nhạc
-            self.hp_vol_slider.setValue(int(music_cfg.get("hp_volume", 50)))
+            # Cấu hình Nhạc (mặc định 100% âm lượng gốc thực tế)
+            self.hp_vol_slider.setValue(int(music_cfg.get("hp_volume", 100)))
             self.discord_vol_slider.setValue(int(music_cfg.get("discord_volume", 50)))
             self.ducking_cb.setChecked(music_cfg.get("ducking", False))
             
@@ -2243,13 +2299,13 @@ class MainWindow(QMainWindow):
             if 0 <= tab_idx < self.tabs.count():
                 self.tabs.setCurrentIndex(tab_idx)
                 
-            # Khôi phục trạng thái phát nhạc Kênh A
+            # Khôi phục trạng thái phát nhạc Kênh A (trì hoãn nếu --autostart để Bluetooth & Windows Audio khởi tạo xong)
             web_hp = music_cfg.get("web_to_hp", False)
             web_mic = music_cfg.get("web_to_mic", False)
             self.web_to_hp_cb.setChecked(web_hp)
             self.web_to_mic_cb.setChecked(web_mic)
             
-            if web_hp or web_mic:
+            if (web_hp or web_mic) and not getattr(self, '_defer_audio_start', False):
                 self.sync_web_stream()
 
             # Cấu hình Chat Dịch & Overlay
@@ -2718,9 +2774,10 @@ def main():
     except Exception:
         pass
 
+    is_autostart = "--autostart" in sys.argv or "--minimized" in sys.argv
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    window = MainWindow()
+    window = MainWindow(defer_audio_start=is_autostart)
     window._app_instance_mutex = app_mutex
 
     # 2. Lắng nghe tín hiệu IPC khi người dùng bấm mở app lần thứ 2 thì tự hiện cửa sổ
@@ -2743,12 +2800,22 @@ def main():
     except Exception:
         pass
 
-    is_autostart = "--autostart" in sys.argv or "--minimized" in sys.argv
     if is_autostart:
         # Chạy ngầm hoàn toàn trong khay hệ thống (System Tray) khi khởi động cùng Windows
         window.hide()
-        # Tự động kích hoạt lọc âm Mic
-        QTimer.singleShot(600, window.start_audio)
+        def _deferred_autostart_audio():
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+            window.refresh_devices()
+            if window.auto_start_mic_cb.isChecked():
+                window.start_audio()
+            if window.web_to_hp_cb.isChecked() or window.web_to_mic_cb.isChecked():
+                window.sync_web_stream()
+        # Chờ 1.8s để dịch vụ Windows Audio và Bluetooth A2DP kết nối xong sau khi vào Desktop
+        QTimer.singleShot(1800, _deferred_autostart_audio)
         window.tray.showMessage(
             "AI Mic Noise Canceller",
             "Ứng dụng đã khởi động và đang chạy ngầm bảo vệ âm thanh.",

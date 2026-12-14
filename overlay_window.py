@@ -44,6 +44,7 @@ GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
+LWA_ALPHA = 0x00000002
 
 HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
@@ -211,7 +212,7 @@ class GameOverlayWindow(QWidget):
             return
         self._applied_style_key = style_key
 
-        border_color = "#34D399" if self._chat_mode else ("#38BDF8" if not self._locked else "#334155")
+        border_color = "#10B981" if self._chat_mode else ("#3B82F6" if not self._locked else "#1E293B")
         border_width = "2px" if (not self._locked or self._chat_mode) else "1px"
 
         self.setStyleSheet("GameOverlayWindow { background-color: #0F172A; }")
@@ -222,8 +223,8 @@ class GameOverlayWindow(QWidget):
             f"  border-radius: 0px;"
             f"}}"
             f"QLabel#dragBar {{"
-            f"  background-color: #1E3A5F;"
-            f"  color: #7DD3FC; font-size: 10px; font-weight: bold;"
+            f"  background-color: #1E293B;"
+            f"  color: #93C5FD; font-size: 10px; font-weight: bold;"
             f"  border-radius: 4px; padding: 3px 6px;"
             f"}}"
             f"QLabel#statusLabel {{"
@@ -239,35 +240,45 @@ class GameOverlayWindow(QWidget):
             f"  background: transparent; border: none;"
             f"}}"
             f"QLineEdit#chatInput {{"
-            f"  background-color: #0B1220; color: #F8FAFC;"
-            f"  border: 1px solid #34D399; border-radius: 6px;"
+            f"  background-color: #0B1120; color: #F8FAFC;"
+            f"  border: 1px solid #3B82F6; border-radius: 6px;"
             f"  padding: 4px 8px; font-size: {max(11, self._font_size - 1)}px;"
             f"}}"
             f"QPushButton#chatSendBtn {{"
-            f"  background-color: #10B981; color: #FFFFFF; border: none;"
+            f"  background-color: #2563EB; color: #FFFFFF; border: none;"
             f"  border-radius: 6px; font-weight: bold; font-size: 12px;"
             f"}}"
             f"QPushButton#chatSendBtn:hover {{"
-            f"  background-color: #059669;"
+            f"  background-color: #1D4ED8;"
             f"}}"
             f"QFrame#actionBar {{"
             f"  background: transparent; border: none;"
             f"}}"
             f"QPushButton#ovlCopyBtn {{"
-            f"  background-color: #334155; color: #F8FAFC; border: 1px solid #475569;"
+            f"  background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;"
             f"  border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
             f"}}"
             f"QPushButton#ovlCopyBtn:hover {{"
-            f"  background-color: #475569; border-color: #38BDF8;"
+            f"  background-color: #334155; border-color: #3B82F6;"
             f"}}"
             f"QPushButton#ovlSpeakBtn {{"
-            f"  background-color: #0284C7; color: #FFFFFF; border: none;"
+            f"  background-color: #2563EB; color: #FFFFFF; border: none;"
             f"  border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
             f"}}"
             f"QPushButton#ovlSpeakBtn:hover {{"
-            f"  background-color: #0369A1;"
+            f"  background-color: #1D4ED8;"
             f"}}"
         )
+
+    def _sync_win32_opacity(self):
+        """Đồng bộ alpha Win32 khi bật WS_EX_LAYERED (fix tàng hình alpha=0 ở mức 100%)."""
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                alpha = max(1, min(255, int(round(self._opacity * 255))))
+                user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
+        except Exception:
+            pass
 
     def _apply_win32_click_through(self, force: bool = False):
         try:
@@ -282,14 +293,14 @@ class GameOverlayWindow(QWidget):
                     new_style |= WS_EX_TRANSPARENT
                 else:
                     new_style &= ~WS_EX_TRANSPARENT
-            if not force and new_style == self._last_ex_style:
-                return
-            self._last_ex_style = new_style
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
-            if not self._chat_mode:
-                flags |= SWP_NOACTIVATE
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+            if force or new_style != self._last_ex_style:
+                self._last_ex_style = new_style
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+                self._sync_win32_opacity()
+                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+                if not self._chat_mode:
+                    flags |= SWP_NOACTIVATE
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
         except Exception:
             pass
 
@@ -428,6 +439,7 @@ class GameOverlayWindow(QWidget):
         self._apply_dwm_rounded_corners()
         self.setWindowOpacity(self._opacity)
         self._apply_win32_click_through(force=True)
+        self._sync_win32_opacity()
 
     def set_locked(self, locked: bool):
         self._locked = bool(locked)
@@ -451,6 +463,9 @@ class GameOverlayWindow(QWidget):
         if opacity_percent is not None:
             self._opacity = max(20, min(100, int(opacity_percent))) / 100.0
             self.setWindowOpacity(self._opacity)
+            if self.isVisible():
+                self._apply_win32_click_through(force=True)
+                self._sync_win32_opacity()
         if font_size is not None:
             self._font_size = max(10, min(24, int(font_size)))
         if show_original is not None:

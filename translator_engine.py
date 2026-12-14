@@ -141,9 +141,17 @@ class SpeechTranslationService:
         self.ai_refine_enabled = True
         self._edge_tts_cooldown_until = 0.0
         self._ref_cache = OrderedDict()
+        self._ref_cache_lock = threading.Lock()
+        self._tls = threading.local()
 
-        self._http = requests.Session()
-        self._http.headers.update({"User-Agent": "Mozilla/5.0"})
+    def _get_http(self) -> requests.Session:
+        """Mỗi worker thread giữ 1 Session keep-alive riêng để đảm bảo an toàn đa luồng 100%."""
+        sess = getattr(self._tls, "http", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": "Mozilla/5.0"})
+            self._tls.http = sess
+        return sess
 
     def _fetch_online_reference(self, text: str, src_lang: str, dst_lang: str) -> tuple[str, list[str]]:
         """Tra bản dịch và từ điển song ngữ trực tuyến (timeout ngắn) để đối chiếu ngữ nghĩa & từ hiếm."""
@@ -154,14 +162,15 @@ class SpeechTranslationService:
             return clean, []
 
         cache_key = (clean.lower(), src_tr, dst_tr)
-        if cache_key in self._ref_cache:
-            self._ref_cache.move_to_end(cache_key)
-            return self._ref_cache[cache_key]
+        with self._ref_cache_lock:
+            if cache_key in self._ref_cache:
+                self._ref_cache.move_to_end(cache_key)
+                return self._ref_cache[cache_key]
 
         ref_tr = ""
         dict_hints: list[str] = []
         try:
-            resp = self._http.get(
+            resp = self._get_http().get(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": src_tr, "tl": dst_tr, "dt": ["t", "bd"], "q": clean},
                 timeout=1.2,
@@ -181,9 +190,10 @@ class SpeechTranslationService:
             pass
 
         if ref_tr or dict_hints:
-            self._ref_cache[cache_key] = (ref_tr, dict_hints)
-            if len(self._ref_cache) > 100:
-                self._ref_cache.popitem(last=False)
+            with self._ref_cache_lock:
+                self._ref_cache[cache_key] = (ref_tr, dict_hints)
+                if len(self._ref_cache) > 100:
+                    self._ref_cache.popitem(last=False)
         return ref_tr, dict_hints
 
     @staticmethod
@@ -202,7 +212,7 @@ class SpeechTranslationService:
         if src_tr == dst_tr:
             return clean
         try:
-            resp = self._http.get(
+            resp = self._get_http().get(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": src_tr, "tl": dst_tr, "dt": "t", "q": clean},
                 timeout=6,
@@ -243,7 +253,7 @@ class SpeechTranslationService:
             f"Chat message: {src_text}{draft_line}{dict_line}"
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
-        resp = self._http.post(
+        resp = self._get_http().post(
             url,
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
@@ -308,7 +318,7 @@ class SpeechTranslationService:
         chunks = _split_text_chunks(text, max_len=180)
         decoded_parts = []
         for chunk in chunks:
-            resp = self._http.get(
+            resp = self._get_http().get(
                 "https://translate.google.com/translate_tts",
                 params={"ie": "UTF-8", "q": chunk, "tl": tl, "client": "tw-ob"},
                 timeout=6,
@@ -343,7 +353,7 @@ class SpeechTranslationService:
 
     @staticmethod
     def _synthesize_sapi_offline(text: str) -> np.ndarray:
-        safe_text = (text or "").replace("'", "''")
+        safe_text = (text or "").replace("\r", " ").replace("\n", " ").replace("'", "''")
         ps = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
@@ -420,6 +430,8 @@ class VoiceTranslatorController:
         self.last_translated = ""
 
         self._pending_tts = None
+        self._translate_seq = 0
+        self._speak_busy = False
         self._lock = threading.Lock()
 
         self.on_translated = None  # Callback(original_text, translated_text)
@@ -547,6 +559,11 @@ class VoiceTranslatorController:
             self._emit_status("⚠️ Chưa có bản dịch để phát.", "#F59E0B")
             return
 
+        with self._lock:
+            if self._speak_busy:
+                return
+            self._speak_busy = True
+
         dst_lang = self.dst_lang
         tts_vol = self.tts_volume
         preview_hp = self.preview_to_headphone
@@ -567,6 +584,8 @@ class VoiceTranslatorController:
             except Exception as e:
                 self._emit_status(f"Lỗi tạo giọng/TTS: {e}", "#EF4444")
             finally:
+                with self._lock:
+                    self._speak_busy = False
                 if not handed_off:
                     self._emit_state("idle")
 
@@ -582,6 +601,8 @@ class VoiceTranslatorController:
 
         with self._lock:
             self._pending_tts = None
+            self._translate_seq += 1
+            my_seq = self._translate_seq
 
         self._emit_state("translating")
         self._emit_status("🔄 Đang dịch câu vừa gõ...", "#F59E0B")
@@ -589,6 +610,9 @@ class VoiceTranslatorController:
         def _text_worker():
             try:
                 corrected_src, translated, tag = self.service.translate_smart(text, src_lang, dst_lang)
+                with self._lock:
+                    if my_seq != self._translate_seq:
+                        return
                 if not translated:
                     self._emit_status("⚠️ Không dịch được câu vừa nhập.", "#EF4444")
                     self._emit_state("idle")
@@ -607,6 +631,9 @@ class VoiceTranslatorController:
                     "#34D399",
                 )
             except Exception as e:
+                with self._lock:
+                    if my_seq != self._translate_seq:
+                        return
                 self._emit_status(f"Lỗi dịch: {e}", "#EF4444")
                 self._emit_state("idle")
 

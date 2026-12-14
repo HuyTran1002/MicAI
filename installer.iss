@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8E9B3F4A-7C2D-4F1E-9A6B-5D4C3E2F1A0B}
 AppName=AI Mic Noise Canceller
-AppVersion=2.0.0
+AppVersion=2.1.0
 DefaultDirName={localappdata}\Programs\AIMicNoiseCanceller
 DefaultGroupName=AI Mic Noise Canceller
 PrivilegesRequired=lowest
